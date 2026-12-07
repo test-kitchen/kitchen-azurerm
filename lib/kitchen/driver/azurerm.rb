@@ -2,6 +2,7 @@ require "kitchen"
 
 require_relative "azure_credentials"
 require_relative "azure/errors"
+require_relative "azurerm_version"
 require "securerandom" unless defined?(SecureRandom)
 require "base64" unless defined?(Base64)
 autoload :SSHKey, "sshkey"
@@ -29,7 +30,20 @@ module Kitchen
       # @return [Azure::ArmClient, nil]
       attr_accessor :arm_client
 
+      # The writer needs a docstring of its own: one comment above an
+      # attr_accessor is copied to both methods, so the argument the writer
+      # takes can only be described here. The directive has to come after the
+      # accessor - placed before it, the accessor overwrites it.
+
+      # @!method arm_client=(client)
+      #   Replaces the ARM client.
+      #
+      #   @param client [Azure::ArmClient, nil] the client to use.
+      #   @return [Azure::ArmClient, nil] the client that was set.
+
       kitchen_driver_api_version 2
+
+      plugin_version Kitchen::Driver::AZURERM_VERSION
 
       # Settings that Azure retirements have made inoperable. They are still
       # accepted so that an existing kitchen.yml keeps loading, but they no
@@ -66,8 +80,12 @@ module Kitchen
 
       # Ubuntu 22.04 LTS, generation 2. Canonical renamed their offers after
       # 18.04, so the old "UbuntuServer" offer no longer resolves at all.
+      #
+      # @return [String]
+      DEFAULT_IMAGE_URN = "Canonical:0001-com-ubuntu-server-jammy:22_04-lts-gen2:latest".freeze
+
       default_config(:image_urn) do |_config|
-        "Canonical:0001-com-ubuntu-server-jammy:22_04-lts-gen2:latest"
+        DEFAULT_IMAGE_URN
       end
 
       default_config(:image_id) do |_config|
@@ -249,6 +267,8 @@ module Kitchen
       # @param state [Hash] the instance state, mutated in place.
       # @return [void]
       # @raise [RuntimeError] if no +subscription_id+ can be resolved.
+      # @raise [Kitchen::UserError] if +os_disk_size_gb+ is not a whole number,
+      #   or the public half of the transport's SSH key cannot be found.
       # @raise [Azure::OperationError] if an Azure API call fails
       #   for any reason other than an already-running deployment.
       def create(state)
@@ -273,18 +293,91 @@ module Kitchen
         end
 
         begin
-          run_deployment(state, "pre-deploy", pre_deployment(config[:pre_deployment_template], config[:pre_deployment_parameters])) if File.file?(config[:pre_deployment_template])
+          run_deployment(state, "pre-deploy", pre_deployment(config[:pre_deployment_template], config[:pre_deployment_parameters])) if File.file?(config[:pre_deployment_template].to_s)
 
           run_deployment(state, "deploy", deployment(deployment_parameters))
           store_deployment_credentials(state, deployment_parameters)
 
-          run_deployment(state, "post-deploy", post_deployment(config[:post_deployment_template], config[:post_deployment_parameters])) if File.file?(config[:post_deployment_template])
+          run_deployment(state, "post-deploy", post_deployment(config[:post_deployment_template], config[:post_deployment_parameters])) if File.file?(config[:post_deployment_template].to_s)
         rescue Azure::OperationError => operation_error
           info operation_error.body["error"]
           raise operation_error
         end
 
         state[:hostname] = resolve_hostname(state, deployment_parameters["nicName"])
+      end
+
+      # Settings the driver cannot supply a default for, and what they are.
+      #
+      # @return [Hash{Symbol => String}]
+      REQUIRED_CONFIG = {
+        subscription_id: "the Azure subscription to deploy into",
+        location: "the Azure region to deploy into, e.g. eastus",
+        machine_size: "the VM size to deploy, e.g. Standard_D2s_v3",
+      }.freeze
+
+      # Checks configuration and credentials, for +kitchen doctor+.
+      #
+      # Deployment failures are usually one of two things: a required setting
+      # nobody filled in, or credentials that do not work. Both otherwise
+      # surface as an Azure error partway through a create, once the resource
+      # group already exists, so this looks for them up front.
+      #
+      # @param _state [Hash] the instance state. Test Kitchen passes it, but
+      #   the checks are about configuration and credentials, which exist
+      #   before any instance does, so it is ignored.
+      # @return [Boolean] true when a problem was found, as +kitchen doctor+
+      #   expects.
+      def doctor(_state)
+        problems = missing_required_config
+        problems += unreachable_azure if problems.empty?
+        problems.each { |problem| error("kitchen-azurerm: #{problem}") }
+        problems.any?
+      end
+
+      # Required settings that were left unset.
+      #
+      # @return [Array<String>]
+      def missing_required_config
+        REQUIRED_CONFIG.select { |option, _| config[option].to_s.empty? }
+          .map { |option, purpose| "#{option} is not set. It has no default: give it #{purpose}." }
+      end
+
+      # Whether Azure answers, accepts the credentials, and knows the
+      # subscription.
+      #
+      # Reads the subscription rather than probing a resource group: ARM
+      # answers a resource group HEAD with 404 both for a subscription that
+      # does not exist and for one that merely has no such group, so it cannot
+      # tell a wrong subscription from a healthy one. Reading the subscription
+      # gives back either its details or +SubscriptionNotFound+.
+      #
+      # @return [Array<String>]
+      def unreachable_azure
+        Kitchen::Driver::AzureCredentials.new(subscription_id: config[:subscription_id],
+          environment: config[:azure_environment]).arm_client.subscription
+        []
+      rescue Azure::OperationError => operation_error
+        [azure_problem(operation_error)]
+      rescue Azure::TransientError => transient_error
+        ["Could not reach Azure (#{transient_error.message})."]
+      end
+
+      # Describes an OperationError raised while checking Azure.
+      #
+      # An error carrying no Azure error code never reached ARM - it comes
+      # from acquiring the token, and already explains itself. Announcing that
+      # Azure rejected a request that was never made only sends the reader
+      # looking in the wrong place.
+      #
+      # @param operation_error [Azure::OperationError]
+      # @return [String]
+      def azure_problem(operation_error)
+        return operation_error.message unless operation_error.code
+
+        "Azure rejected the request (#{operation_error.code}: " \
+          "#{operation_error.detail || operation_error.message}). " \
+          "Check the credentials, and that they can reach subscription #{config[:subscription_id]}."
       end
 
       # Builds the ARM parameter values for the virtual machine deployment.
@@ -329,8 +422,21 @@ module Kitchen
       def image_parameters
         return { "imageId" => config[:image_id] } if config[:image_id].to_s != ""
 
-        publisher, offer, sku, version = config[:image_urn].split(":", 4)
+        publisher, offer, sku, version = image_urn.split(":", 4)
         { "imagePublisher" => publisher, "imageOffer" => offer, "imageSku" => sku, "imageVersion" => version }
+      end
+
+      # The Marketplace image URN to deploy from.
+      #
+      # An +image_urn:+ written with no value is nil rather than "", which
+      # counts as unset here the way it does everywhere else in the driver -
+      # so it falls back to {DEFAULT_IMAGE_URN} rather than failing with a
+      # Ruby error naming neither the setting nor the file it came from.
+      #
+      # @return [String]
+      def image_urn
+        urn = config[:image_urn].to_s
+        urn.empty? ? DEFAULT_IMAGE_URN : urn
       end
 
       # The OS disk size, as a number ARM will accept.
@@ -467,7 +573,13 @@ module Kitchen
         state.key?(property) && !state[property].to_s.empty?
       end
 
-      # Fills in any state values that are not already present.
+      # Fills in any state values that are not already present, and drops the
+      # generated password when the transport authenticates with an SSH key.
+      #
+      # +use_managed_disks+ is copied across with the settings that are still
+      # read, even though Azure's retirement of unmanaged disks left nothing
+      # reading it - see {DEPRECATED_CONFIG}. It is written as nil, since the
+      # setting has no default.
       #
       # @param state [Hash] existing Hash of state values.
       # @return [Hash] the same Hash, with defaults applied.
@@ -614,7 +726,12 @@ module Kitchen
         KEY_GENERATION_MUTEX.synchronize do
           generate_key_pair(private_key_filename) unless File.file?(private_key_filename)
 
-          public_key_filename = instance.transport[:ssh_public_key] || "#{private_key_filename}.pub"
+          explicit = instance.transport[:ssh_public_key]
+          public_key_filename = explicit || "#{private_key_filename}.pub"
+          unless File.file?(public_key_filename)
+            raise Kitchen::UserError, missing_public_key_message(private_key_filename, public_key_filename, explicit)
+          end
+
           File.read(public_key_filename).strip
         end
       end
@@ -633,6 +750,33 @@ module Kitchen
         File.chmod(0600, private_key_filename)
         File.write("#{private_key_filename}.pub", key.ssh_public_key)
         File.chmod(0600, "#{private_key_filename}.pub")
+      end
+
+      # Explains that the public half of the transport's key could not be found.
+      #
+      # +ssh_key+ names the *private* key, so a user who keeps only that has
+      # nothing wrong with their kitchen.yml. They used to get a raw
+      # Errno::ENOENT for a ".pub" path they never wrote, with nothing to say
+      # where it came from or what to do about it.
+      #
+      # The key cannot simply be derived: sshkey only reads PEM-encoded RSA,
+      # while ssh-keygen has emitted the OpenSSH format by default since 7.8
+      # and ed25519 keys are never PEM. +ssh-keygen -y+ handles every format,
+      # so point at that instead.
+      #
+      # @param private_key_filename [String] the configured private key.
+      # @param public_key_filename [String] where the public key was looked for.
+      # @param explicit [String, nil] +ssh_public_key+, when the user set it.
+      # @return [String]
+      def missing_public_key_message(private_key_filename, public_key_filename, explicit)
+        if explicit
+          "The transport's ssh_public_key setting points at #{public_key_filename}, which does not exist. " \
+            "Correct the path, or remove the setting to use #{private_key_filename}.pub."
+        else
+          "No public key was found at #{public_key_filename}. The transport's ssh_key setting names the " \
+            "private key, and the public half of it has to go on the virtual machine. Create it with: " \
+            "ssh-keygen -y -f #{private_key_filename} > #{public_key_filename}"
+        end
       end
 
       # Builds the pre-deployment from a caller-supplied ARM template file.
@@ -809,7 +953,9 @@ module Kitchen
       # worse than saying so promptly.
       #
       # @param state [Hash] the instance state.
-      # @return [Hash] +:live+, +:state+, +:resource_id+ and +:message+.
+      # @return [Hash] always +:live+, +:state+ and +:message+; +:resource_id+
+      #   only when the virtual machine was found, since nothing else knows
+      #   which resource to name.
       def status(state)
         resource_group = state[:azure_resource_group_name]
         vm_name = state[:vm_name]
@@ -1270,7 +1416,11 @@ module Kitchen
 
       # Base64-encoded custom data for the VM.
       #
-      # @return [String, nil] nil when no +custom_data+ is configured.
+      # An unset +custom_data+ is "" rather than nil, which encodes to "" - so
+      # callers guard on the setting being empty rather than on this returning
+      # nil.
+      #
+      # @return [String, nil] nil only when +custom_data+ is explicitly nil.
       def prepared_custom_data
         return nil if config[:custom_data].nil?
 
@@ -1419,7 +1569,7 @@ module Kitchen
       # Requests deletion of a resource group without waiting for it to finish.
       #
       # @param resource_group_name [String] the resource group name.
-      # @return [Object] the operation response.
+      # @return [void] ARM answers a delete with no body worth returning.
       def delete_resource_group_async(resource_group_name)
         with_azure_retries("while sending resource group deletion request for '#{resource_group_name}'.") do
           arm_client.delete_resource_group(resource_group_name)
