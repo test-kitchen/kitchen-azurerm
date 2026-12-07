@@ -16,11 +16,9 @@ Gem::Specification.new do |spec|
   spec.files         = Dir["LICENSE", "lib/**/*", "templates/**/*"]
   spec.require_paths = ["lib"]
 
-  spec.required_ruby_version = ">= 3.2"
+  spec.required_ruby_version = ">= 3.1"
 
-  spec.add_dependency "azure_mgmt_network2", "~> 1.0.1", ">= 1.0.1"
-  spec.add_dependency "azure_mgmt_resources2", "~> 1.0.1", ">= 1.0.1"
   spec.add_dependency "inifile", "~> 3.0", ">= 3.0.0"
   spec.add_dependency "sshkey", ">= 1.0.0", "< 4"
-  spec.add_dependency "test-kitchen", ">= 1.20", "< 4.0"
+  spec.add_dependency "test-kitchen", ">= 3.0", "< 6.0"
 end
