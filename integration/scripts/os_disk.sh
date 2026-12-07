@@ -9,7 +9,5 @@ root_device="$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")"
 size="$(lsblk -dn -o SIZE "/dev/${root_device}" | tr -d ' ')"
 echo "root disk ${root_device}: ${size}"
 
-case "${size}" in
-  6[0-9]G) echo "OK: os_disk_size_gb" ;;
-  *) echo "FAIL: expected an OS disk of about 64G, got ${size}"; exit 1 ;;
-esac
+[ "${size}" = 64G ] || { echo "FAIL: expected a 64G OS disk, got ${size}"; exit 1; }
+echo "OK: os_disk_size_gb"

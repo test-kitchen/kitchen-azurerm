@@ -73,10 +73,9 @@ demand through **Actions → Integration Tests → Run workflow**. It is never
 triggered by a pull request: secrets are not available to forks, and every run
 costs money.
 
-CI authenticates with workload identity federation, exchanging GitHub's OIDC
-token for an Entra ID one, so no client secret is stored. That also makes CI the
-only place `Azure::WorkloadIdentityToken` is exercised — it cannot run on a
-developer's machine.
+CI authenticates with workload identity federation. The workflow refreshes the
+short-lived GitHub OIDC assertion during tests and cleanup so the driver's
+`Azure::WorkloadIdentityToken` can exchange it for an Entra ID access token.
 
 It needs three repository secrets, and a federated credential on the app
 registration scoped to this repository:
@@ -89,8 +88,8 @@ registration scoped to this repository:
 
 ## Adding a suite
 
-Add it to `kitchen.yml` with a script in `scripts/`. Assertions live in the
-**provisioner**, not a verifier: the script is transferred over the driver's own
-transport and executed on the instance, so reaching the machine at all is part
-of every assertion, and a non-zero exit fails the suite. Keep each suite pointed
-at one behaviour — when it fails, its name should say what broke.
+Add it to `kitchen.yml` with a script in `scripts/`. The shell provisioner
+transfers and runs the script over the configured transport. A non-zero exit
+fails the suite. For checks that need Kitchen state or Azure's control plane,
+add an assertion in [`azurerm_integration.rb`](lib/kitchen/verifier/azurerm_integration.rb).
+Keep each suite focused on one behaviour.

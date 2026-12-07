@@ -4,6 +4,8 @@
 # the suite asked for.
 #
 # See integration/README.md for how to run these.
+# <% require "json" %>
+# <% $LOAD_PATH.unshift(File.join(__dir__, "lib")) %>
 
 driver:
   name: azurerm
@@ -12,18 +14,15 @@ driver:
   machine_size: Standard_B1s
   resource_group_tags:
     created-by: kitchen-azurerm-integration
-    run-id: <%= ENV.fetch("KITCHEN_RUN_ID", "local") %>
+    run-id: <%= ENV.fetch("KITCHEN_RUN_ID", "local").to_json %>
 
-# Assertions live in the provisioner rather than a verifier: the script is
-# transferred over the driver's own transport and run on the instance, so
-# reaching the machine at all is part of every assertion, and a non-zero exit
-# fails the suite.
+# The provisioner runs guest assertions over the configured transport.
+# The verifier checks behaviours that require Kitchen state or Azure metadata.
 provisioner:
   name: shell
 
 verifier:
-  name: shell
-  command: echo "assertions run in the provisioner"
+  name: azurerm_integration
 
 platforms:
   - name: ubuntu-2204
