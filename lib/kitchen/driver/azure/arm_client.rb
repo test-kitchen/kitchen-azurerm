@@ -171,6 +171,49 @@ module Kitchen
             api_version: NETWORK_API_VERSION).json
         end
 
+        # Performs an export request by ARM resource ID.
+        #
+        # @param method [Symbol]
+        # @param id [String] ARM resource ID or action path.
+        # @param api_version [String]
+        # @param query [Hash] additional query parameters.
+        # @param body [Hash, nil]
+        # @param allow [Array<Integer>]
+        # @param headers [Hash]
+        # @return [Http::Response]
+        def export_request(method, id, api_version: COMPUTE_API_VERSION, query: {}, body: nil, allow: [], headers: {})
+          call(method, escape(id), api_version:, query:, body:, allow:, headers:, retry_writes: false)
+        end
+
+        # Validates an ARM polling URL before it is persisted or authenticated.
+        #
+        # @param url [String]
+        # @param continuation [Boolean] whether this is a list continuation.
+        # @return [String]
+        def export_operation_url(url, continuation: false)
+          uri = URI.parse(url)
+          endpoint = URI.parse(environment.resource_manager_url)
+          allowed_query = continuation || URI.decode_www_form(uri.query.to_s).all? do |key, value|
+            (key == "api-version" && value.match?(/\A[0-9-]+(?:-preview)?\z/)) ||
+              (key == "monitor" && %w{true false}.include?(value))
+          end
+          unless uri.scheme == "https" && uri.host == endpoint.host && uri.port == endpoint.port &&
+              uri.userinfo.nil? && uri.fragment.nil? && uri.path.start_with?("/") && allowed_query
+            raise OperationError, "Azure returned an unexpected export operation URL"
+          end
+
+          uri.to_s
+        end
+
+        # Reads an ARM polling or continuation URL.
+        #
+        # @param url [String]
+        # @param continuation [Boolean] whether this is a list continuation.
+        # @return [Http::Response]
+        def export_operation(url, continuation: false)
+          request(:get, export_operation_url(url, continuation:), "export status")
+        end
+
         private
 
         # @param name [String]
@@ -217,16 +260,21 @@ module Kitchen
         # @param allow [Array<Integer>] non-2xx statuses to treat as success.
         # @return [Http::Response]
         # @raise [OperationError] when ARM returns an unexpected status.
-        def call(method, path, api_version:, body: nil, allow: [])
-          url = "#{environment.resource_manager_url.chomp("/")}#{path}?api-version=#{api_version}"
+        def call(method, path, api_version:, body: nil, allow: [], query: {}, headers: {}, retry_writes: true)
+          params = URI.encode_www_form({ "api-version" => api_version }.merge(query))
+          url = "#{environment.resource_manager_url.chomp("/")}#{path}?#{params}"
+          request(method, url, path, body:, allow:, headers:, retry_writes:)
+        end
+
+        def request(method, url, path, body: nil, allow: [], headers: {}, retry_writes: true)
           headers = {
             "Authorization" => token_provider.authorization_header,
             "Accept" => "application/json",
             "User-Agent" => "kitchen-azurerm/#{Kitchen::Driver::AZURERM_VERSION}",
-          }
+          }.merge(headers)
           headers["Content-Type"] = "application/json" if body
 
-          response = Http.request(method:, url:, headers:, body: body && JSON.generate(body))
+          response = Http.request(method:, url:, headers:, body: body && JSON.generate(body), retry_writes:)
           return response if response.success? || allow.include?(response.status)
 
           raise OperationError.new(

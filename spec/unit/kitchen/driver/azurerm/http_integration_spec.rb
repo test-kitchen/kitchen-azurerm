@@ -81,6 +81,42 @@ RSpec.describe Kitchen::Driver::Azurerm, "over HTTP" do
     expect(a_request(:put, resource_group)).to have_been_made.twice
   end
 
+  it "launches an exact Gallery version with a fresh OS profile" do
+    version_id = "/subscriptions/#{subscription_id}/resourceGroups/images/providers/Microsoft.Compute/galleries/private/images/jammy/versions/1.2.3"
+    driver = build_driver(subscription_id:, location: "eastus2", image_id: version_id, username: "fresh")
+    driver.create(state)
+
+    expect(a_request(:put, %r{/deployments/deploy-}).with { |request|
+      properties = JSON.parse(request.body).fetch("properties")
+      vm = vm_resource(properties.fetch("template")).fetch("properties")
+      expect(properties.dig("parameters", "imageId", "value")).to eq(version_id)
+      expect(vm.dig("storageProfile", "imageReference", "id")).to eq("[parameters('imageId')]")
+      expect(vm.dig("osProfile", "adminUsername")).to eq("[parameters('adminUsername')]")
+      expect(properties.dig("parameters", "adminUsername", "value")).to eq("fresh")
+      true
+    }).to have_been_made
+  end
+
+  it "captures mutation response headers and authenticates only same-cloud polling links" do
+    client = Kitchen::Driver::AzureCredentials.new(subscription_id:, environment: "Azure").arm_client
+    id = "/subscriptions/#{subscription_id}/resourceGroups/images/providers/Microsoft.Compute/galleries/private/images/jammy/versions/1.2.3"
+    status = "#{arm}/providers/Microsoft.Compute/locations/eastus2/operations/example?api-version=2024-03-03"
+    submit = stub_request(:put, "https://management.azure.com#{id}?api-version=2024-03-03")
+      .with(headers: { "If-None-Match" => "*" }, body: '{"location":"eastus2"}')
+      .to_return(status: 202, headers: { "Azure-AsyncOperation" => status, "Retry-After" => "7" })
+    poll = stub_request(:get, status).with(headers: { "Authorization" => "Bearer a-token" })
+      .to_return(status: 200, body: '{"status":"Succeeded"}')
+
+    response = client.export_request(:put, id, api_version: "2024-03-03",
+      body: { "location" => "eastus2" }, headers: { "If-None-Match" => "*" })
+    expect(response.headers).to include("azure-asyncoperation" => status, "retry-after" => "7")
+    expect(client.export_operation(status).json).to eq("status" => "Succeeded")
+    expect { client.export_operation("https://outside.invalid/operations/example") }
+      .to raise_error(Kitchen::Driver::Azure::OperationError, /unexpected export operation URL/)
+    expect(submit).to have_been_requested.once
+    expect(poll).to have_been_requested.once
+  end
+
   describe "#destroy" do
     let(:state) do
       { uuid: "abc123", server_id: "vmabc123", azure_resource_group_name: "kitchen-rg",
