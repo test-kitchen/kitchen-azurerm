@@ -4,20 +4,20 @@ require "securerandom" unless defined?(SecureRandom)
 require "shellwords" unless defined?(Shellwords)
 
 require_relative "export_journal"
+require_relative "export_operations"
+require_relative "export_resources"
 
 module Kitchen
   module Driver
     module Azure
       # Exports a private, generalised Gallery version from a disposable copy.
       class GalleryExport
-        class Failed < Kitchen::UserError; end
-
         VERSION_ID = %r{\A/subscriptions/([\da-f-]{36})/resourceGroups/([\w.()-]+)/providers/Microsoft\.Compute/galleries/[\w.-]+/images/[\w.-]+/versions/(\d+\.\d+\.\d+)\z}i
         GALLERY_API = "2024-03-03".freeze
-        DISK_API = "2025-01-02".freeze
         PERMISSIONS_API = "2022-04-01".freeze
         TAG = "kitchen-export-id".freeze
         RUN_COMMAND = "prepare-image".freeze
+        UNSAFE_CAPTURE = "Snapshot capture did not establish a safe point. Request a new version after cleanup".freeze
         RUN_COMMAND_API = "2024-11-01".freeze
         POLL_INTERVAL = 10
         GUEST = %w{canonical 0001-com-ubuntu-server-jammy 22_04-lts-gen2}.freeze
@@ -85,6 +85,7 @@ module Kitchen
           journal = ExportJournal.new(@config.fetch(:export_journal_directory), @client.environment.resource_manager_url.downcase)
           journal.synchronize(@source_id, @destination) do
             @journal = journal
+            @operations = ExportOperations.new(@client, journal, &method(:observed))
             @deadline = monotonic + @timeout
             @next_progress = monotonic
             run_attempt
@@ -95,6 +96,7 @@ module Kitchen
 
         def run_attempt
           begin_attempt unless record
+          @resources = ExportResources.new(@source_group, record.fetch("id"))
           if record["complete"]
             raise Kitchen::UserError, record["failure"] if record["failure"]
 
@@ -103,14 +105,12 @@ module Kitchen
           end
 
           begin
-            if record["failure"]
-              restore_source
-            else
+            unless record["failure"] || record["stage"] == "cleanup"
               capture_disk
               prepare_copy
               publish
             end
-          rescue Failed => e
+          rescue ExportFailed => e
             save("failure" => e.message)
           end
 
@@ -153,9 +153,14 @@ module Kitchen
         end
 
         def read_script
-          path = File.expand_path(@config[:export_prepare_script].to_s, @config[:kitchen_root] || Dir.pwd)
+          configured_path = @config[:export_prepare_script].to_s
+          if configured_path.empty?
+            raise Kitchen::UserError, "Set export_prepare_script to a project-owned Bash script"
+          end
+
+          path = File.expand_path(configured_path, @config[:kitchen_root] || Dir.pwd)
           unless File.file?(path) && File.readable?(path)
-            raise Kitchen::UserError, "Set export_prepare_script to a readable project-owned Bash script"
+            raise Kitchen::UserError, "Cannot read export_prepare_script at #{path}"
           end
 
           script = File.binread(path)
@@ -210,7 +215,7 @@ module Kitchen
 
           urn = storage.fetch("imageReference", {}).values_at("publisher", "offer", "sku").map { |value| value.to_s.downcase }
           security = properties.dig("securityProfile", "securityType")
-          disk = get(disk_id, api_version: DISK_API)&.fetch("properties", {}) || {}
+          disk = get(disk_id, api_version: ExportResources::DISK_API)&.fetch("properties", {}) || {}
           unless urn == GUEST && source["plan"].nil? && properties.dig("osProfile", "adminUsername") &&
               [nil, "Standard"].include?(security) && disk["hyperVGeneration"] == "V2" &&
               ["", "x64"].include?(disk["architecture"].to_s.downcase) && [nil, "Standard"].include?(disk.dig("securityProfile", "securityType")) &&
@@ -284,40 +289,67 @@ module Kitchen
             return
           end
 
+          # Older journals can contain a source restart with no confirmed snapshot.
+          raise ExportFailed, UNSAFE_CAPTURE if record.dig("operations", "start-source")
+
           assert_original_source
           begin
             if record.fetch("initial_power") == "running"
               save("restore" => true)
               power_action("stop-source", @source_id, "powerOff", "stopped")
             elsif power_state(get("#{@source_id}/instanceView")) != record.fetch("initial_power")
-              raise Failed, "The Azure source power state changed before capture"
+              raise ExportFailed, "The Azure source power state changed before capture"
             end
             ensure_resource(:snapshot, "creationData" => { "createOption" => "Copy", "sourceResourceId" => record.fetch("source_disk") },
               "networkAccessPolicy" => "DenyAll", "publicNetworkAccess" => "Disabled")
             save("snapshot_ready" => true)
-          rescue ::StandardError, Interrupt
-            begin
-              # Restore the source after interruption. A snapshot only
-              # qualifies for export if Azure confirms it before restoration.
-              with_recovery_time { recover_capture }
-            rescue ::StandardError => e
-              @logger.error("Azure export #{record.fetch("id")} recovery: #{e.message}")
+          rescue ExportOperations::Throttled => e
+            if e.key == "stop-source"
+              # Azure rejected the shutdown, so there is no restoration to do.
+              save("restore" => false)
+              raise
             end
+
+            recover_interrupted_capture
+            if record["failure"]
+              raise Kitchen::UserError, "Azure throttled snapshot capture. #{record.fetch("failure")}"
+            end
+
+            raise
+          rescue ::StandardError, Interrupt
+            recover_interrupted_capture
             raise
           end
           restore_source
         end
 
+        def recover_interrupted_capture
+          # Restore the source after an interruption. The snapshot qualifies
+          # for export only if Azure confirms it before restoration.
+          with_recovery_time { recover_capture }
+        rescue ::StandardError => e
+          @logger.error("Azure export #{record.fetch("id")} recovery: #{e.message}")
+        end
+
         def recover_capture
-          if record["restore"] && !record["snapshot_ready"] && record.fetch("resources").include?("snapshot")
-            snapshot = get(resource_id(:snapshot))
-            if snapshot && owned?(snapshot) && snapshot.dig("properties", "provisioningState") == "Succeeded"
+          return unless record["restore"]
+
+          unless record["snapshot_ready"]
+            snapshot = get(@resources.id(:snapshot), api_version: ExportResources::DISK_API) if record.fetch("resources").include?("snapshot")
+            if owned?(snapshot) && snapshot.dig("properties", "provisioningState") == "Succeeded"
               save("snapshot_ready" => true)
-            else
-              save("failure" => "Snapshot capture did not establish a safe point. Request a new version after cleanup")
             end
           end
-          restore_source
+        ensure
+          if record["restore"]
+            begin
+              unless record["snapshot_ready"]
+                save("failure" => UNSAFE_CAPTURE)
+              end
+            ensure
+              restore_source
+            end
+          end
         end
 
         def restore_source
@@ -363,63 +395,31 @@ module Kitchen
             create_copy
             prepare_guest
           end
-          assert_owned!(get(resource_id(:vm)), resource_id(:vm))
-          power_action("deallocate-copy", resource_id(:vm), "deallocate", "deallocated")
+          assert_owned!(get(@resources.id(:vm)), @resources.id(:vm))
+          power_action("deallocate-copy", @resources.id(:vm), "deallocate", "deallocated")
           generalize_copy
           save("generalized" => true)
         end
 
         def generalize_copy
-          operation("generalize-copy", :post, "#{resource_id(:vm)}/generalize", allow_repeat: true)
-          wait_for("copy generalisation") { poll_operation("generalize-copy") }
+          @operations.submit("generalize-copy", :post, "#{@resources.id(:vm)}/generalize", allow_repeat: true)
+          wait_for("copy generalisation") { @operations.poll("generalize-copy") }
         rescue OperationError => e
           raise unless e.code == "OperationNotAllowed" && e.detail.to_s.match?(/\balready (?:been )?generali[sz]ed\b/i)
 
-          save_operation("generalize-copy", { "accepted" => true, "done" => true })
+          @operations.remember("generalize-copy", { "accepted" => true, "done" => true })
         end
 
         def create_copy
-          ensure_resource(:disk, "creationData" => { "createOption" => "Copy", "sourceResourceId" => resource_id(:snapshot) },
-            "osType" => "Linux", "hyperVGeneration" => "V2", "networkAccessPolicy" => "DenyAll", "publicNetworkAccess" => "Disabled")
-          ensure_resource(:nsg, "securityRules" => [deny_rule("Inbound"), deny_rule("Outbound")])
-          ensure_resource(:vnet, "addressSpace" => { "addressPrefixes" => ["10.190.0.0/24"] },
-            "subnets" => [{ "name" => "preparation", "properties" => {
-              "addressPrefix" => "10.190.0.0/24", "defaultOutboundAccess" => false,
-              "networkSecurityGroup" => { "id" => resource_id(:nsg) }
-            } }])
-          ensure_resource(:nic, "ipConfigurations" => [{ "name" => "internal", "properties" => {
-                            "subnet" => { "id" => "#{resource_id(:vnet)}/subnets/preparation" }, "privateIPAllocationMethod" => "Dynamic"
-                          } }])
-          ensure_resource(:vm, "hardwareProfile" => { "vmSize" => record.fetch("size") },
-            "storageProfile" => {
-              "osDisk" => {
-                "name" => resource_id(:disk).split("/").last,
-                "osType" => "Linux",
-                "createOption" => "Attach",
-                "managedDisk" => { "id" => resource_id(:disk) },
-                "deleteOption" => "Detach",
-              },
-            },
-            "networkProfile" => { "networkInterfaces" => [{ "id" => resource_id(:nic),
-                                                            "properties" => { "deleteOption" => "Detach", "primary" => true } }] })
+          @resources.each_copy_resource(record.fetch("size")) { |kind, properties| ensure_resource(kind, properties) }
           wait_for("disposable VM agent") do
-            view = get("#{resource_id(:vm)}/instanceView")
+            view = get("#{@resources.id(:vm)}/instanceView")
             Array(view&.dig("vmAgent", "statuses")).any? { |status| status["code"] == "ProvisioningState/succeeded" }
           end
         end
 
-        def deny_rule(direction)
-          {
-            "name" => "Deny#{direction}", "properties" => {
-              "priority" => 100, "direction" => direction, "access" => "Deny", "protocol" => "*",
-              "sourcePortRange" => "*", "destinationPortRange" => "*",
-              "sourceAddressPrefix" => "*", "destinationAddressPrefix" => "*"
-            }
-          }
-        end
-
         def prepare_guest
-          assert_owned!(get(resource_id(:vm)), resource_id(:vm))
+          assert_owned!(get(@resources.id(:vm)), @resources.id(:vm))
           unless record.fetch("operations").key?(command_id)
             body = {
               "location" => record.fetch("location"),
@@ -428,17 +428,17 @@ module Kitchen
                 "asyncExecution" => true, "timeoutInSeconds" => [@timeout, 3600].min
               },
             }
-            operation(command_id, :put, command_id, body:, api_version: RUN_COMMAND_API)
+            @operations.submit(command_id, :put, command_id, body:, api_version: RUN_COMMAND_API)
           end
           wait_for("guest preparation") do
-            poll_operation(command_id)
+            @operations.poll(command_id)
             run = get(command_id, api_version: RUN_COMMAND_API, query: { "$expand" => "instanceView" })
             view = run&.dig("properties", "instanceView") || {}
             execution = view["executionState"]
             observed("guest preparation #{execution}") if execution
             if TERMINAL_STATES.include?(execution) || %w{TimedOut Aborted}.include?(execution) ||
                 (execution == "Succeeded" && view["exitCode"] != 0)
-              raise Failed, "The preparation script failed on the disposable VM (#{execution}, exit #{view["exitCode"]})"
+              raise ExportFailed, "The preparation script failed on the disposable VM (#{execution}, exit #{view["exitCode"]})"
             end
 
             execution == "Succeeded" && view["exitCode"] == 0
@@ -477,7 +477,7 @@ module Kitchen
           announce_artifact if record["acknowledged"]
 
           wait_for("Gallery version provisioning and replication") do
-            published = poll_operation("publish")
+            published = @operations.poll("publish")
             current = get(@destination, api_version: GALLERY_API, query: { "$expand" => "ReplicationStatus" })
             if current
               assert_version!(current)
@@ -492,18 +492,18 @@ module Kitchen
         end
 
         def submit_version
-          assert_owned!(get(resource_id(:vm)), resource_id(:vm))
+          assert_owned!(get(@resources.id(:vm)), @resources.id(:vm))
           body = {
             "location" => record.fetch("location"), "tags" => tags,
             "properties" => {
-              "storageProfile" => { "source" => { "virtualMachineId" => resource_id(:vm) } },
+              "storageProfile" => { "source" => { "virtualMachineId" => @resources.id(:vm) } },
               "publishingProfile" => {
                 "excludeFromLatest" => true,
                 "targetRegions" => record.fetch("regions").map { |name| { "name" => name, "regionalReplicaCount" => 1 } },
               },
             }
           }
-          operation("publish", :put, @destination, body:, api_version: GALLERY_API,
+          @operations.submit("publish", :put, @destination, body:, api_version: GALLERY_API,
             headers: { "If-None-Match" => "*" })
         rescue OperationError => e
           if [409, 412].include?(e.status)
@@ -521,7 +521,7 @@ module Kitchen
           regional = Array(replication["summary"]).to_h { |entry| [normalise_region(entry["region"]), entry["state"]] }
           observed("Gallery provisioning #{provisioning}, replication #{regional.map { |region, state| "#{region}=#{state}" }.join(", ")}")
           if TERMINAL_STATES.include?(provisioning) || ([replication["aggregatedState"]] + regional.values).include?("Failed")
-            raise Failed, "Azure reported a failed Gallery version. The Gallery owner can inspect or retire it"
+            raise ExportFailed, "Azure reported a failed Gallery version. The Gallery owner can inspect or retire it"
           end
 
           provisioning == "Succeeded" && replication["aggregatedState"] == "Completed" &&
@@ -542,19 +542,19 @@ module Kitchen
 
           source = version.dig("properties", "storageProfile", "source") || {}
           id = source["virtualMachineId"] || source["id"]
-          reject_collision if id && !id.casecmp?(resource_id(:vm))
+          reject_collision if id && !id.casecmp?(@resources.id(:vm))
         end
 
         def reject_collision
-          raise Failed, "Azure Gallery version already exists and belongs to another export: #{@destination}"
+          raise ExportFailed, "Azure Gallery version already exists and belongs to another export: #{@destination}"
         end
 
         def cleanup
           save("stage" => "cleanup")
           restore_source
           record.fetch("resources").reverse_each do |kind|
-            id = resource_id(kind)
-            api = resource_api(kind)
+            id = @resources.id(kind)
+            api = @resources.api(kind)
             wait_for("cleanup of #{kind}") { remove_resource(kind, id, api) }
           end
         end
@@ -562,7 +562,7 @@ module Kitchen
         def remove_resource(kind, id, api)
           create = record.dig("operations", id)
           return true unless create
-          return false unless poll_operation(id, accept_failure: true)
+          return false unless @operations.poll(id, accept_failure: true)
 
           current = get(id, api_version: api)
           deletion = "delete-#{kind}"
@@ -570,43 +570,43 @@ module Kitchen
             assert_owned!(current, id)
             state = current.dig("properties", "provisioningState")
             return false if %w{Creating Updating}.include?(state)
-            return false unless poll_operation(deletion, accept_failure: true)
+            return false unless @operations.poll(deletion, accept_failure: true)
 
-            operation(deletion, :delete, id, api_version: api, allow_repeat: true, allow: [404])
+            @operations.submit(deletion, :delete, id, api_version: api, allow_repeat: true, allow: [404])
             false
           else
             # A lost PUT response and a missing GET cannot prove Azure did
             # not accept the resource. Keep it in the recovery journal.
             return false if !record.dig("operations", id, "done") && !record.dig("operations", deletion)
 
-            poll_operation(deletion, accept_failure: true)
+            @operations.poll(deletion, accept_failure: true)
           end
         end
 
         def ensure_resource(kind, properties)
-          id = resource_id(kind)
-          api = resource_api(kind)
+          id = @resources.id(kind)
+          api = @resources.api(kind)
           unless record.dig("operations", id)
-            raise Failed, "Azure export resource name collision: #{id}" if get(id, api_version: api)
+            raise ExportFailed, "Azure export resource name collision: #{id}" if get(id, api_version: api)
 
             save("resources" => record.fetch("resources") | [kind.to_s])
           end
           body = { "location" => record.fetch("location"), "tags" => tags, "properties" => properties }
-          operation(id, :put, id, api_version: api, body:, headers: { "If-None-Match" => "*" })
+          @operations.submit(id, :put, id, api_version: api, body:, headers: { "If-None-Match" => "*" })
           wait_for("provisioning of #{kind}") do
-            ready = poll_operation(id)
+            ready = @operations.poll(id)
             resource = get(id, api_version: api)
             if resource
               assert_owned!(resource, id)
               state = resource.dig("properties", "provisioningState")
               observed("#{kind} #{state}")
               if TERMINAL_STATES.include?(state)
-                save_operation(id, { "accepted" => true, "done" => true, "failed" => state })
-                raise Failed, "Azure could not provision #{kind}: #{state}"
+                @operations.remember(id, { "accepted" => true, "done" => true, "failed" => state })
+                raise ExportFailed, "Azure could not provision #{kind}: #{state}"
               end
 
               if state == "Succeeded" && ready
-                save_operation(id, { "accepted" => true, "done" => true }) unless record.dig("operations", id, "done")
+                @operations.remember(id, { "accepted" => true, "done" => true }) unless record.dig("operations", id, "done")
                 true
               end
             end
@@ -625,43 +625,23 @@ module Kitchen
           raise Kitchen::UserError, "Azure export ownership cannot be confirmed for #{id}" unless owned?(resource)
         end
 
-        def resource_id(kind)
-          provider, type, suffix = {
-            "snapshot" => %w{Compute snapshots snap},
-            "disk" => %w{Compute disks os},
-            "nsg" => %w{Network networkSecurityGroups nsg},
-            "vnet" => %w{Network virtualNetworks net},
-            "nic" => %w{Network networkInterfaces nic},
-            "vm" => %w{Compute virtualMachines vm},
-          }.fetch(kind.to_s)
-          "#{@source_group}/providers/Microsoft.#{provider}/#{type}/tkexp-#{record.fetch("id")}-#{suffix}"
-        end
-
-        def resource_api(kind)
-          case kind.to_s
-          when "snapshot", "disk" then DISK_API
-          when "nsg", "vnet", "nic" then ArmClient::NETWORK_API_VERSION
-          else ArmClient::COMPUTE_API_VERSION
-          end
-        end
-
         def command_id
-          "#{resource_id(:vm)}/runCommands/#{RUN_COMMAND}"
+          "#{@resources.id(:vm)}/runCommands/#{RUN_COMMAND}"
         end
 
         def power_action(key, id, action, target)
           current = power_state(get("#{id}/instanceView"))
           existing = record.dig("operations", key)
-          return if current == target && (!existing || poll_operation(key))
+          return if current == target && (!existing || @operations.poll(key))
 
-          operation(key, :post, "#{id}/#{action}", allow_repeat: true,
+          @operations.submit(key, :post, "#{id}/#{action}", allow_repeat: true,
             query: action == "powerOff" ? { "skipShutdown" => "false" } : {})
           settle_power(key, id, target)
         end
 
         def settle_power(key, id, target)
           wait_for("#{key} to reach #{target}") do
-            done = poll_operation(key)
+            done = @operations.poll(key)
             power = power_state(get("#{id}/instanceView"))
             observed("#{key} #{power || "unknown"}")
             done && power == target
@@ -672,69 +652,6 @@ module Kitchen
           Array(view && view["statuses"]).filter_map { |status| status["code"] }.find do |code|
             code.start_with?("PowerState/")
           end&.split("/")&.last
-        end
-
-        def operation(key, method, path, allow_repeat: false, **options)
-          existing = record.dig("operations", key)
-          return if existing && (!allow_repeat || (existing["accepted"] && !existing["failed"]))
-
-          save_operation(key, {})
-          response = @client.export_request(method, path, **options)
-          headers = response.headers || {}
-          url = headers["azure-asyncoperation"] || headers["location"]
-          values = { "accepted" => true }
-          if url
-            values["url"] = @client.export_operation_url(url)
-            values["poll_after"] = Time.now.to_i + retry_after(headers)
-          elsif response.status != 202
-            values["done"] = true
-          end
-          save_operation(key, values)
-        rescue OperationError => e
-          if e.status && e.status.between?(400, 499) && ![408, 429].include?(e.status)
-            save_operations(record.fetch("operations").reject { |name, _| name == key })
-          end
-          raise
-        end
-
-        def poll_operation(key, accept_failure: false)
-          pending = record.dig("operations", key)
-          return true unless pending
-
-          if pending["failed"] && !accept_failure
-            raise Failed, "Azure export operation failed: #{key} (#{pending["failed"]})"
-          end
-          return true unless pending["url"] && !pending["done"]
-          return false if pending.fetch("poll_after") > Time.now.to_i
-
-          response = @client.export_operation(pending.fetch("url"))
-          json = response.json || {}
-          state = json["status"] || json.dig("properties", "provisioningState")
-          observed("ARM operation #{state || response.status}")
-          if TERMINAL_STATES.include?(state)
-            save_operation(key, pending.merge("done" => true, "failed" => state))
-            raise Failed, "Azure export operation failed: #{key} (#{state})" unless accept_failure
-
-            return true
-          end
-
-          complete = state == "Succeeded" || (state.nil? && [200, 201, 204].include?(response.status))
-          save_operation(key, pending.merge("done" => complete,
-            "poll_after" => Time.now.to_i + retry_after(response.headers || {})))
-          complete
-        end
-
-        def retry_after(headers)
-          value = Integer(headers["retry-after"].to_s, 10, exception: false)
-          value && value > 0 ? value : POLL_INTERVAL
-        end
-
-        def save_operation(key, value)
-          save_operations(record.fetch("operations").merge(key => value))
-        end
-
-        def save_operations(operations)
-          save("operations" => operations)
         end
 
         def get(id, **options)

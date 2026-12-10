@@ -103,7 +103,7 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
     end
 
     resource = @resources[id]
-    if resource && id == VERSION && options.dig(:query, "$expand") == "ReplicationStatus"
+    if resource && id == config[:export_gallery_version_id] && options.dig(:query, "$expand") == "ReplicationStatus"
       replication = {
         "aggregatedState" => "Completed",
         "summary" => [
@@ -125,7 +125,7 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
     if id.include?("/virtualMachines/") && !id.include?("/runCommands/")
       @copy_power = "running"
     end
-    if id == VERSION
+    if id == config[:export_gallery_version_id]
       raise transient, "reply lost after Azure accepted the version" if @lose_response
       raise Interrupt if @interrupt_publish
 
@@ -174,7 +174,7 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
     stop = writes.find { |method, id| method == :post && id == "#{SOURCE}/powerOff" }
     start = writes.find { |method, id| method == :post && id == "#{SOURCE}/start" }
     snapshot = writes.find { |method, id| method == :put && id.include?("/snapshots/") }
-    publication = writes.find { |method, id| method == :put && id == VERSION }
+    publication = writes.find { |method, id| method == :put && id == config[:export_gallery_version_id] }
     indices = [stop, snapshot, start, copied_vm, publication].map { |request| writes.index(request) }
     expect(indices).to eq(indices.sort)
     expect(stop.last).to include(query: { "skipShutdown" => "false" })
@@ -230,6 +230,109 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
     expect(connection).to have_received(:call).once
   end
 
+  it "allows a new version when capture fails after shutdown but before requesting a snapshot" do
+    snapshot_check_failed = false
+    allow(client).to receive(:export_request).with(:get, %r{/snapshots/}, any_args) do |_, id, **options|
+      unless snapshot_check_failed
+        snapshot_check_failed = true
+        raise transient, "snapshot lookup failed"
+      end
+      azure_get(id, options)
+    end
+
+    expect { export }.to raise_error(Kitchen::UserError, /snapshot lookup failed/)
+    expect(@power).to eq("running")
+    expect { export }.to raise_error(Kitchen::UserError, /safe point/)
+    expect(writes.count { |method, id| method == :post && id == "#{SOURCE}/powerOff" }).to eq(1)
+    expect(@resources).not_to have_key(VERSION)
+
+    next_version = "#{DEFINITION}/versions/1.2.4"
+    config[:export_gallery_version_id] = next_version
+    expect(export).to eq(next_version)
+  end
+
+  it "restores the source even when Azure cannot confirm a snapshot after a lost response" do
+    allow(client).to receive(:export_request).with(:put, %r{/snapshots/}, any_args) do |_, id, **options|
+      azure_put(id, options.fetch(:body))
+      raise transient, "snapshot response lost"
+    end
+    reads = 0
+    allow(client).to receive(:export_request).with(:get, %r{/snapshots/}, any_args) do |_, id, **options|
+      reads += 1
+      if reads == 2
+        expect(options[:api_version]).to eq("2025-01-02")
+        raise transient, "snapshot confirmation failed"
+      end
+      azure_get(id, options)
+    end
+
+    expect { export }.to raise_error(Kitchen::UserError, /snapshot response lost/)
+    expect(@power).to eq("running")
+    expect(connection).to have_received(:call).once
+    expect { export }.to raise_error(Kitchen::UserError, /safe point/)
+    expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION)
+  end
+
+  it "resubmits a temporary disk creation that Azure explicitly throttled" do
+    disk_creates = 0
+    allow(client).to receive(:export_request).with(:put, %r{/disks/}, any_args) do |_, id, **options|
+      disk_creates += 1
+      raise arm_error.new("throttled", status: 429, headers: { "retry-after" => "17" }) if disk_creates == 1
+
+      azure_put(id, options.fetch(:body))
+    end
+
+    expect { export }.to raise_error(Kitchen::UserError, /throttled.*Retry this export after 17 seconds/)
+    expect(@power).to eq("running")
+    @clock += 15
+    expect { export }.to raise_error(Kitchen::UserError, /after 2 seconds/)
+    expect(disk_creates).to eq(1)
+    @clock += 2
+    expect(export).to eq(VERSION)
+    expect(disk_creates).to eq(2)
+  end
+
+  it "waits to retry a shutdown that Azure explicitly throttled" do
+    stops = 0
+    allow(client).to receive(:export_request).with(:post, "#{SOURCE}/powerOff", any_args) do |*, **|
+      stops += 1
+      raise arm_error.new("throttled", status: 429, headers: { "retry-after" => "17" }) if stops == 1
+
+      azure_post("#{SOURCE}/powerOff")
+    end
+
+    expect { export }.to raise_error(Kitchen::UserError, /throttled stop-source.*17 seconds/)
+    expect(@power).to eq("running")
+    expect(connection).not_to have_received(:call)
+    expect { export }.to raise_error(Kitchen::UserError, /throttled stop-source.*17 seconds/)
+    expect(stops).to eq(1)
+    @clock += 17
+    expect(export).to eq(VERSION)
+    expect(stops).to eq(2)
+  end
+
+  it "cleans up older journals that already restarted the source without a confirmed snapshot" do
+    lock = Kitchen::Driver::Azure::ExportJournal.new(config.fetch(:export_journal_directory), environment.resource_manager_url)
+    lock.synchronize(SOURCE, VERSION) do
+      lock.start("id" => "existing-export", "destination" => VERSION, "stage" => "capture",
+        "operations" => { "stop-source" => { "accepted" => true, "done" => true },
+                          "start-source" => { "accepted" => true, "done" => true } },
+        "resources" => [], "restore" => false)
+    end
+
+    expect { export }.to raise_error(Kitchen::UserError, /safe point/)
+    expect(writes).to be_empty
+    expect(journal).to include('"complete":true')
+  end
+
+  it "shows the resolved preparation script path before touching Azure" do
+    config[:kitchen_root] = @directory
+    config[:export_prepare_script] = "missing/prepare.sh"
+
+    expect { export }.to raise_error(Kitchen::UserError, "Cannot read export_prepare_script at #{File.join(@directory, "missing/prepare.sh")}")
+    expect(@calls).to be_empty
+  end
+
   it "rejects attached data disks before making external changes" do
     @resources[SOURCE]["properties"]["storageProfile"]["dataDisks"] = [{ "lun" => 0 }]
     expect { export }.to raise_error(Kitchen::UserError, /no data disks/)
@@ -270,7 +373,7 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
     expect { export }.to raise_error(Kitchen::UserError, /reply lost.*same export/)
     expect(@resources.keys).to include(VERSION)
     expect(export).to eq(VERSION)
-    expect(writes.count { |method, id| method == :put && id == VERSION }).to eq(1)
+    expect(writes.count { |method, id| method == :put && id == config[:export_gallery_version_id] }).to eq(1)
     expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION, VERSION)
   end
 
@@ -278,7 +381,7 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
     @interrupt_publish = true
     expect { export }.to raise_error(Interrupt)
     expect(export).to eq(VERSION)
-    expect(writes.count { |method, id| method == :put && id == VERSION }).to eq(1)
+    expect(writes.count { |method, id| method == :put && id == config[:export_gallery_version_id] }).to eq(1)
   end
 
   it "preserves the copy while any intended region is still replicating" do
@@ -296,7 +399,17 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
     expect(journal).not_to include('"complete":true')
     @deny_delete = false
     expect(export).to eq(VERSION)
-    expect(writes.count { |method, id| method == :put && id == VERSION }).to eq(1)
+    expect(writes.count { |method, id| method == :put && id == config[:export_gallery_version_id] }).to eq(1)
+    expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION, VERSION)
+  end
+
+  it "finishes cleanup after replication even when the published version is no longer readable" do
+    @deny_delete = true
+    expect { export }.to raise_error(Kitchen::UserError, /cleanup denied/)
+    @deny_delete = false
+    expect(client).not_to receive(:export_request).with(:get, VERSION, any_args)
+
+    expect(export).to eq(VERSION)
     expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION, VERSION)
   end
 
@@ -308,7 +421,7 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
 
     expect { export }.to raise_error(Kitchen::UserError, /no version visible/)
     expect { export }.to raise_error(Kitchen::UserError, /waiting for Gallery version/)
-    expect(writes.count { |method, id| method == :put && id == VERSION }).to eq(1)
+    expect(writes.count { |method, id| method == :put && id == config[:export_gallery_version_id] }).to eq(1)
     expect(writes.none? { |method, _| method == :delete }).to be(true)
     reservation = Kitchen::Driver::Azure::ExportJournal.new(config.fetch(:export_journal_directory), environment.resource_manager_url)
     expect do

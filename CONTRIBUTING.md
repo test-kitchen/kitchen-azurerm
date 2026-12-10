@@ -93,6 +93,9 @@ Ruby standard library. The pieces live under `lib/kitchen/driver/azure/`:
 | `token_provider.rb` | Acquires and caches access tokens: workload identity federation, service principal, managed identity, or `az login`. |
 | `arm_client.rb` | The ten ARM requests the driver makes. |
 | `http.rb` | A small `Net::HTTP` wrapper that separates transient network failures from real API errors. |
+| `gallery_export.rb` | Coordinates capture, source restoration, guest preparation, publication and cleanup. |
+| `export_journal.rb` | Locks the export and persists its recovery state. |
+| `export_operations.rb` and `export_resources.rb` | Track ARM mutations and define the temporary Azure resources. |
 
 One trap worth knowing about: Test Kitchen defines `Kitchen::StandardError`, and
 this code lives inside `module Kitchen`. A bare `StandardError` in that namespace

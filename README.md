@@ -423,9 +423,12 @@ the recorded export. Keep the journal in place. It defaults to
 directory with file locking when different runners operate on the same source
 or destination. Coordinate version reservations with external Gallery writers.
 If Azure's response was lost and the version is still missing, Kitchen keeps
-the attempt pending until Azure reports an outcome. For a new artifact after
-a completed attempt, configure an unused version explicitly. The Gallery owner
-manages sharing and retirement.
+the attempt pending until Azure reports an outcome. When Azure explicitly
+throttles a write, wait for the reported delay and repeat the same export.
+If Kitchen restored the source without confirming a snapshot, repeat the
+same export to finish cleanup, then choose a fresh version. To publish another
+artifact after a completed attempt, configure an unused version. The Gallery
+owner manages sharing and retirement.
 
 ## Other commands
 

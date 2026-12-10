@@ -280,7 +280,8 @@ module Kitchen
           raise OperationError.new(
             "Azure returned HTTP #{response.status} for #{method.to_s.upcase} #{path}",
             status: response.status,
-            body: error_body(response)
+            body: error_body(response),
+            headers: response.headers
           )
         end
 
