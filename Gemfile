@@ -5,7 +5,7 @@ gemspec development_group: :test
 group :test do
   gem "rake", ">= 11.0"
   gem "rspec", "~> 3.13"
-  gem "webmock", "~> 3.19"
+  gem "webmock", "~> 5.0"
 end
 
 group :development do
