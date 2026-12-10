@@ -5,6 +5,19 @@ This CHANGELOG is maintained by the [release-please-action](google-github-action
 
 ## Unreleased
 
+## [2.5.0](https://github.com/test-kitchen/kitchen-azurerm/compare/v2.4.0...v2.5.0) (2026-12-10)
+
+
+### Features
+
+* add Azure Spot VM support ([45e880f](https://github.com/test-kitchen/kitchen-azurerm/commit/45e880f3a291b8ee601d6d19861609988ba15187))
+* add live Azure integration suites ([75472f0](https://github.com/test-kitchen/kitchen-azurerm/commit/75472f03dc55e9b80133c1fc001bea07848e80e7))
+
+
+### Bug Fixes
+
+* allow Test Kitchen 5 ([be12063](https://github.com/test-kitchen/kitchen-azurerm/commit/be12063a0ef9eb50ae2bd6997e9030e0b377758e))
+
 ## [2.4.0](https://github.com/test-kitchen/kitchen-azurerm/compare/v2.3.0...v2.4.0) (2026-08-30)
 
 
