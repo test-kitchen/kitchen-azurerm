@@ -14,6 +14,37 @@ RSpec.describe Kitchen::Driver::Azurerm, "#create" do
     record_deployments(arm_client)
   end
 
+  describe "host encryption" do
+    %w{public internal}.each do |network|
+      context "with the #{network} template" do
+        let(:config) do
+          network == "internal" ? { vnet_id: "/vnet", subnet_id: "default" } : {}
+        end
+        let(:deployment) { submitted_deployments.first[:deployment]["properties"] }
+        let(:template) { deployment["template"] }
+        let(:security_profile) { vm_resource(template)["properties"]["securityProfile"] }
+
+        it "omits the security profile and encryption parameter by default" do
+          driver.create(state)
+          expect(security_profile).to be_nil
+          expect(template["parameters"]).not_to have_key("encryptionAtHost")
+          expect(deployment_parameters).not_to have_key("encryptionAtHost")
+        end
+
+        context "when enabled" do
+          let(:config) { super().merge(encryption_at_host: true) }
+
+          it "submits encryption at host as a boolean ARM parameter" do
+            driver.create(state)
+            expect(security_profile).to eq("encryptionAtHost" => "[parameters('encryptionAtHost')]")
+            expect(template["parameters"]["encryptionAtHost"]).to include("type" => "bool")
+            expect(deployment_parameters["encryptionAtHost"]).to eq("value" => true)
+          end
+        end
+      end
+    end
+  end
+
   describe "Spot compatibility" do
     %w{public internal}.each do |network|
       context "with the #{network} template" do

@@ -262,6 +262,7 @@ Set one of `image_urn` or `image_id`.
 | `custom_data` | `""` | Custom data passed to the VM, as a string or a path to a file. |
 | `use_fqdn_hostname` | `false` | Connect using the FQDN rather than the IP address. |
 | `store_deployment_credentials_in_state` | `true` | Persist the generated credentials in the Test Kitchen state file. |
+| `encryption_at_host` | `false` | Enable [Azure encryption at host](https://learn.microsoft.com/en-us/azure/virtual-machines/disks-enable-host-based-encryption-portal). Requires a supported VM size and registration of the `EncryptionAtHost` feature on the subscription. |
 | `spot_instance` | `false` | Use a Spot VM. |
 | `spot_eviction_policy` | `Deallocate` | Use `Deallocate` to stop the VM or `Delete` to remove it after eviction. |
 | `spot_max_price` | `-1` | Maximum hourly price in USD. `-1` sets the cap to the on-demand price. |

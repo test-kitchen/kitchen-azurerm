@@ -157,6 +157,11 @@
                 "description": "Whether to enable system assigned identity for the vm."
             }
         },
+        <%- if encryption_at_host -%>
+        "encryptionAtHost": {
+            "type": "bool"
+        },
+        <%- end -%>
         "userAssignedIdentities": {
             "type": "object",
             "defaultValue": {},
@@ -397,6 +402,11 @@
                         }
                     ]
                 },
+                <%- if encryption_at_host -%>
+                "securityProfile": {
+                    "encryptionAtHost": "[parameters('encryptionAtHost')]"
+                },
+                <%- end -%>
                 "diagnosticsProfile": {
                     "bootDiagnostics": {
                         "enabled": "[parameters('bootDiagnosticsEnabled')]"

@@ -195,6 +195,10 @@ module Kitchen
         false
       end
 
+      default_config(:encryption_at_host) do |_config|
+        false
+      end
+
       default_config(:user_assigned_identities) do |_config|
         []
       end
@@ -423,6 +427,7 @@ module Kitchen
         parameters["osDiskSizeGb"] = os_disk_size_gb unless config[:os_disk_size_gb].to_s.empty?
         parameters["nsgId"] = config[:nsg_id] unless config[:nsg_id].to_s.empty?
 
+        parameters[:encryptionAtHost] = config[:encryption_at_host] if config[:encryption_at_host]
         parameters.merge!(spot_deployment_parameters) if config[:spot_instance]
         parameters.merge(image_parameters)
       end
@@ -1273,6 +1278,7 @@ module Kitchen
           data_disks_for_vm_json:,
           use_ephemeral_osdisk: config[:use_ephemeral_osdisk],
           spot_instance: config[:spot_instance],
+          encryption_at_host: config[:encryption_at_host],
           ssh_key: instance.transport[:ssh_key],
           plan_json:,
           secret_url: config[:secret_url],
