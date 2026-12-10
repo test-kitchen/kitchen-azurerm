@@ -93,3 +93,11 @@ transfers and runs the script over the configured transport. A non-zero exit
 fails the suite. For checks that need Kitchen state or Azure's control plane,
 add an assertion in [`azurerm_integration.rb`](lib/kitchen/verifier/azurerm_integration.rb).
 Keep each suite focused on one behaviour.
+
+## Manual Gallery acceptance
+
+Follow the [Gallery export guide](../README.md#export-to-azure-compute-gallery)
+with a test subscription and an unused version in a private Gallery. Export
+a provisioned instance and confirm the source is still usable. Destroy the
+source and check replication of the exact version in Azure. Boot a fresh
+Kitchen instance from that version with fresh SSH credentials and verify it.

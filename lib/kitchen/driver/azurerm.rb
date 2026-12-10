@@ -2,6 +2,7 @@ require "kitchen"
 
 require_relative "azure_credentials"
 require_relative "azure/errors"
+require_relative "azure/gallery_export"
 require_relative "azurerm_version"
 require "securerandom" unless defined?(SecureRandom)
 require "base64" unless defined?(Base64)
@@ -318,6 +319,77 @@ module Kitchen
 
         state[:hostname] = resolve_hostname(state, deployment_parameters["nicName"])
       end
+
+      default_config :export_gallery_version_id, nil
+      default_config :export_prepare_script, nil
+      default_config :export_replication_regions, nil
+      default_config :export_timeout, 3600
+      default_config(:export_journal_directory) do |_config|
+        File.expand_path("~/.kitchen/azurerm-exports")
+      end
+
+      # Publishes an existing instance as a private Gallery image version.
+      #
+      # @param state [Hash] persisted state of the instance to export.
+      # @return [String] the exact Gallery version ARM ID.
+      def package(state)
+        source = %i{subscription_id azure_environment azure_resource_group_name vm_name}.to_h do |key|
+          value = state[key]
+          raise Kitchen::UserError, "Azure export requires persisted VM state (missing #{key})" if value.to_s.empty?
+
+          [key, value]
+        end
+        client = status_arm_client(state)
+        Azure::GalleryExport.new(
+          client: client,
+          source_id: virtual_machine_id(source[:subscription_id], source[:azure_resource_group_name], source[:vm_name]),
+          config: config,
+          logger: logger,
+          restore_connection: ->(vm) { refresh_export_connection(client, state, vm) }
+        ).run
+      end
+
+      # Resolves the original VM's address from its current NIC after restart.
+      # Older Core package hooks only read the state file, so save a changed
+      # address explicitly for subsequent Kitchen invocations.
+      def refresh_export_connection(client, state, vm)
+        interfaces = vm.fetch("properties").fetch("networkProfile").fetch("networkInterfaces")
+        primary = interfaces.find { |nic| nic.dig("properties", "primary") } || interfaces.first
+        nic = client.export_request(:get, primary.fetch("id"),
+          api_version: Azure::ArmClient::NETWORK_API_VERSION).json
+        addresses = nic.fetch("properties").fetch("ipConfigurations")
+        address = (addresses.find { |candidate| candidate.dig("properties", "primary") } || addresses.first).fetch("properties")
+        public_ip_id = address.dig("publicIPAddress", "id")
+        hostname = if public_ip_id
+                     public_ip = client.export_request(:get, public_ip_id,
+                       api_version: Azure::ArmClient::NETWORK_API_VERSION).json.fetch("properties")
+                     config[:use_fqdn_hostname] ? public_ip.dig("dnsSettings", "fqdn") : public_ip["ipAddress"]
+                   else
+                     address["privateIPAddress"]
+                   end
+        raise Kitchen::UserError, "Azure did not report a source address after restart" if hostname.to_s.empty?
+
+        save_export_hostname(state, hostname) if state[:hostname] != hostname
+        instance.transport.connection(state).wait_until_ready
+      end
+      private :refresh_export_connection
+
+      def save_export_hostname(state, hostname)
+        file = Kitchen::StateFile.new(config[:kitchen_root] || Dir.pwd, instance.name)
+        current = file.read
+        unless %i{server_id uuid vm_name azure_resource_group_name subscription_id}.all? { |key| current[key] == state[key] }
+          raise Kitchen::UserError, "Kitchen state changed during Azure export"
+        end
+
+        current[:hostname] = hostname
+        if file.respond_to?(:write_atomically)
+          file.write_atomically(current)
+        else
+          file.write(current)
+        end
+        state[:hostname] = hostname
+      end
+      private :save_export_hostname
 
       # Settings the driver cannot supply a default for, and what they are.
       #
