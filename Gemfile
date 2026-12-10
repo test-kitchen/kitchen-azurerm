@@ -21,7 +21,7 @@ end
 group :integration do
   # Ubuntu 22.04's sshd will not negotiate ciphers with net-ssh 4, which older
   # resolutions of this tree can otherwise pick up.
-  gem "net-ssh", "~> 7.3"
+  gem "net-ssh", "~> 8.0"
   gem "winrm", "~> 2.3"
   gem "winrm-elevated", "~> 1.2"
   gem "winrm-fs", "~> 1.3"
