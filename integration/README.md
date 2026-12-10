@@ -94,24 +94,10 @@ fails the suite. For checks that need Kitchen state or Azure's control plane,
 add an assertion in [`azurerm_integration.rb`](lib/kitchen/verifier/azurerm_integration.rb).
 Keep each suite focused on one behaviour.
 
-## Azure Compute Gallery round trip
+## Manual Gallery acceptance
 
-Use a dedicated private Generalized Linux Gen2 x64 definition with Standard
-security, an Azure CLI session and driver credentials for the test
-subscription, and three unused version numbers. Each run leaves two published
-versions for the Gallery owner to retain or retire.
-
-```sh
-export AZURE_SUBSCRIPTION_ID=...
-export KITCHEN_GALLERY_DEFINITION_ID=/subscriptions/.../resourceGroups/.../providers/Microsoft.Compute/galleries/.../images/...
-export KITCHEN_GALLERY_VERSION_PREFIX=1.42
-bash integration/gallery-round-trip.sh
-```
-
-The harness provisions source instances, exports from running and stopped
-sources, and checks restoration, failed preparation, a version collision and
-cleanup. It destroys both sources before creating the three image consumers.
-Two consumers use the same version to check independent machine IDs and SSH
-host keys. Each consumer must accept the fresh key, reject the build key and
-run the retained fixture without provisioning again. The harness prints a
-working directory containing the Kitchen state, journal and evidence.
+Follow the [Gallery export guide](../README.md#export-to-azure-compute-gallery)
+with a test subscription and an unused version in a private Gallery. Export
+a provisioned instance and confirm the source is still usable. Destroy the
+source and check replication of the exact version in Azure. Boot a fresh
+Kitchen instance from that version with fresh SSH credentials and verify it.

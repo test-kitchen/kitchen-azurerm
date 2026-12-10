@@ -385,9 +385,7 @@ build account and its access, removing SSH host keys, resetting the machine ID,
 and clearing cloud-init and Azure provisioning state. Remove application
 credentials and other build-specific data from the copy before handing it off.
 Keep secrets out of the script because Azure stores its contents in the Run
-Command resource. The script receives `KITCHEN_EXPORT_BUILD_USER`. The
-[integration preparation script](integration/scripts/prepare-gallery-image.sh)
-shows the steps for the fixture.
+Command resource. The script receives `KITCHEN_EXPORT_BUILD_USER`.
 
 `export_replication_regions` defaults to the source region. Kitchen always
 includes the source region when extra regions are configured. `export_timeout`
