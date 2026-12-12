@@ -2,8 +2,7 @@ require "kitchen"
 
 require_relative "azure_credentials"
 require_relative "azure/errors"
-require_relative "azure/gallery_export"
-require_relative "azure/source_connection"
+require_relative "azure/image_publishing"
 require_relative "azurerm_version"
 require "securerandom" unless defined?(SecureRandom)
 require "base64" unless defined?(Base64)
@@ -26,6 +25,8 @@ module Kitchen
     #
     # @see https://github.com/test-kitchen/kitchen-azurerm
     class Azurerm < Kitchen::Driver::Base
+      include Azure::ImagePublishing
+
       # Client for the Azure Resource Manager API, built during {#create} or
       # {#destroy} once credentials have been resolved.
       #
@@ -247,6 +248,9 @@ module Kitchen
         false
       end
 
+      default_config :trusted_launch, false
+      default_config :encryption_at_host, false
+
       default_config(:spot_instance) do |_config|
         false
       end
@@ -287,6 +291,7 @@ module Kitchen
       #   for any reason other than an already-running deployment.
       def create(state)
         warn_about_deprecated_config
+        validate_security_settings
         state = validate_state(state)
         deployment_parameters = build_deployment_parameters(state)
 
@@ -331,28 +336,6 @@ module Kitchen
       default_config :export_timeout, 3600
       default_config(:export_journal_directory) do |_config|
         File.expand_path("~/.kitchen/azurerm-exports")
-      end
-
-      # Publishes an existing instance as a private Gallery image version.
-      #
-      # @param state [Hash] persisted state of the instance to export.
-      # @return [String] the exact Gallery version ARM ID.
-      def package(state)
-        source = %i{subscription_id azure_environment azure_resource_group_name vm_name}.to_h do |key|
-          value = state[key]
-          raise Kitchen::UserError, "Azure export requires persisted VM state (missing #{key})" if value.to_s.empty?
-
-          [key, value]
-        end
-        client = status_arm_client(state)
-        Azure::GalleryExport.new(
-          client: client,
-          identity: Azure::ExportIdentity.new(state),
-          source_id: virtual_machine_id(source[:subscription_id], source[:azure_resource_group_name], source[:vm_name]),
-          config: config,
-          logger: logger,
-          restore_connection: Azure::SourceConnection.new(client, instance, state, config)
-        ).run
       end
 
       # Settings the driver cannot supply a default for, and what they are.
@@ -1040,12 +1023,15 @@ module Kitchen
       # @return [void]
       # @raise [Azure::OperationError] if an Azure API call fails.
       def destroy(state)
-        # TODO: We have some not so fun state issues we need to clean up
-        state[:azure_environment] = config[:azure_environment] unless existing_state_value?(state, :azure_environment)
-        state[:subscription_id] = config[:subscription_id] unless existing_state_value?(state, :subscription_id)
+        if state[:publication_cleanup_pending]
+          @arm_client = publication_cleanup_client(state)
+        else
+          state[:azure_environment] = config[:azure_environment] unless existing_state_value?(state, :azure_environment)
+          state[:subscription_id] = config[:subscription_id] unless existing_state_value?(state, :subscription_id)
 
-        @arm_client = Kitchen::Driver::AzureCredentials.new(subscription_id: state[:subscription_id],
-          environment: state[:azure_environment]).arm_client
+          @arm_client = Kitchen::Driver::AzureCredentials.new(subscription_id: state[:subscription_id],
+            environment: state[:azure_environment]).arm_client
+        end
 
         return if destroy_orphaned_explicit_resource_group(state)
 
@@ -1313,6 +1299,7 @@ module Kitchen
           data_disks_for_vm_json:,
           use_ephemeral_osdisk: config[:use_ephemeral_osdisk],
           spot_instance: config[:spot_instance],
+          security_profile_json: vm_security_profile&.to_json,
           ssh_key: instance.transport[:ssh_key],
           plan_json:,
           secret_url: config[:secret_url],
@@ -1336,6 +1323,30 @@ module Kitchen
           ))
         end
       end
+
+      def validate_security_settings
+        %i{trusted_launch encryption_at_host}.each do |setting|
+          value = config[setting]
+          unless value.nil? || value == true || value == false
+            raise Kitchen::UserError, "#{setting} must be a YAML boolean"
+          end
+        end
+      end
+
+      # @return [Hash, nil] optional Azure VM security settings.
+      def vm_security_profile
+        validate_security_settings
+        profile = {}
+        if config[:trusted_launch]
+          profile["securityType"] = "TrustedLaunch"
+          profile["uefiSettings"] = { "secureBootEnabled" => true, "vTpmEnabled" => true }
+        end
+
+        profile["encryptionAtHost"] = true if config[:encryption_at_host]
+        profile unless profile.empty?
+      end
+
+      private :vm_security_profile, :validate_security_settings
 
       # Resource id of the subnet the network interface attaches to.
       #

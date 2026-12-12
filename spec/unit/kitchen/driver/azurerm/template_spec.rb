@@ -5,6 +5,37 @@ RSpec.describe Kitchen::Driver::Azurerm, "deployment template rendering" do
   let(:transport) { transport_double }
   let(:platform_name) { "ubuntu-22.04" }
 
+  describe "Azure VM security" do
+    it "omits securityProfile by default" do
+      expect(vm_resource(rendered_template(driver))["properties"]).not_to have_key("securityProfile")
+    end
+
+    it "enables Trusted Launch with Secure Boot and vTPM" do
+      hardened = build_driver(trusted_launch: true)
+      expect(vm_resource(rendered_template(hardened)).dig("properties", "securityProfile")).to eq(
+        "securityType" => "TrustedLaunch",
+        "uefiSettings" => { "secureBootEnabled" => true, "vTpmEnabled" => true }
+      )
+    end
+
+    it "can enable host encryption independently in a private VNet" do
+      encrypted = build_driver(vnet_id: "/subscriptions/x/resourceGroups/y/providers/Microsoft.Network/virtualNetworks/vnet",
+        subnet_id: "subnet-1", encryption_at_host: true)
+      expect(vm_resource(rendered_template(encrypted)).dig("properties", "securityProfile")).to eq("encryptionAtHost" => true)
+    end
+
+    it "rejects a quoted setting before creating the resource group" do
+      expect(Kitchen::Driver::AzureCredentials).not_to receive(:new)
+      expect { build_driver(encryption_at_host: "false").create({}) }
+        .to raise_error(Kitchen::UserError, "encryption_at_host must be a YAML boolean")
+    end
+
+    it "rejects a quoted setting before rendering any resources" do
+      expect { rendered_template(build_driver(trusted_launch: "true")) }
+        .to raise_error(Kitchen::UserError, "trusted_launch must be a YAML boolean")
+    end
+  end
+
   describe "#virtual_machine_deployment_template" do
     it "renders valid JSON for the default configuration" do
       expect(driver.virtual_machine_deployment_template).to be_a_valid_arm_template

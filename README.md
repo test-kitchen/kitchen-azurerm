@@ -28,6 +28,7 @@ please raise an issue.
 - [Authentication](#authentication)
 - [Configuration reference](#configuration-reference)
 - [Export to Azure Compute Gallery](#export-to-azure-compute-gallery)
+- [Build and validate images with Azure VM Image Builder](#build-and-validate-images-with-azure-vm-image-builder)
 - [Other commands](#other-commands)
 - [Common setups](#common-setups)
 - [Finding an image URN](#finding-an-image-urn)
@@ -258,6 +259,8 @@ Set one of `image_urn` or `image_id`.
 | `vm_name` | `nil` | Explicit VM name. Generated from `vm_prefix` if unset. |
 | `vm_prefix` | `"tk-"` | Prefix for the generated VM name. |
 | `vm_tags` | `{}` | Tags applied to the VM. |
+| `trusted_launch` | `false` | Request Azure Trusted Launch with Secure Boot and vTPM. Requires a compatible Gen2 image and VM size. |
+| `encryption_at_host` | `false` | Request Azure encryption at host for OS, data and temporary disk data on a supported VM size. |
 | `username` | `"azure"` | Admin username created on the VM. |
 | `password` | *generated* | Admin password. A random one is generated if unset. |
 | `custom_data` | `""` | Custom data passed to the VM, as a string or a path to a file. |
@@ -424,8 +427,40 @@ groups. Azure still evaluates deny assignments, policies and quotas when it
 processes the requests. The Gallery's RBAC grants also apply to the new version.
 [Permissions and asynchronous operations](https://learn.microsoft.com/azure/azure-resource-manager/management/async-operations#permission-for-tracking-async-status)
 
-With Test Kitchen 4.2.1, run `kitchen package INSTANCE` with an exact
-instance name. Core builds exposing `kitchen snapshot export INSTANCE` use the
+The publication hook was tested with Core commit `79755792`. That revision
+does not invalidate an earlier verification on every interrupted lifecycle
+action or lock snapshot export against publication. Serialise lifecycle
+commands and run verification again after interrupted changes.
+Each verified publication belongs to the original Kitchen session and
+successful verification action. Use a fresh version after re-verifying. A
+snapshot export cannot satisfy verified publication, even for the same VM.
+Check the commands available in your installation. The development version
+string alone does not identify these capabilities.
+
+- To retain the source, run `kitchen test INSTANCE --destroy=never` followed
+  by `kitchen publish INSTANCE`.
+- For a new build, `kitchen build INSTANCE` first destroys any previous
+  instance, verifies the new source, publishes it and destroys it after success.
+- If publication times out during a build, keep the verified source, state
+  file, journal and version. Resume with `kitchen publish INSTANCE`. Run
+  `kitchen destroy INSTANCE` after successful publication. Repeating
+  `kitchen build` would destroy the source needed for recovery.
+- If Core reports pending cleanup after successful publication, finish with
+  `kitchen destroy INSTANCE`. Kitchen checks the saved VM and OS disk identities
+  before emptying or deleting the group. If the source is missing, replaced
+  or unreadable, cleanup stops. Keep the state file and inspect the resource
+  group before taking further action.
+
+If an explicit resource group is configured with both
+`destroy_explicit_resource_group: false` and
+`destroy_resource_group_contents: false`, use the retained-source workflow
+with `kitchen publish`. Automatic build cleanup cannot remove that VM.
+Kitchen reports the conflict and keeps the source state pending. Check who
+owns the resources before changing any deletion settings.
+
+To snapshot the existing VM on Test Kitchen 4.2.1, run
+`kitchen package INSTANCE` with an exact instance name. This skips verified
+publication. Core builds exposing `kitchen snapshot export INSTANCE` use the
 same driver hook. Kitchen prints the exact Gallery version ID and this command
 once Azure acknowledges publication.
 
@@ -440,9 +475,9 @@ leaves it in the Gallery after `kitchen destroy`. Use the printed version ID
 as `driver.image_id` on a fresh Kitchen instance with fresh SSH
 credentials.
 
-Repeat the same command and version after a timeout or interruption to resume
-the recorded export. Keep the journal in place. It defaults to
-`~/.kitchen/azurerm-exports`. Set `export_journal_directory` to use a shared
+After a timeout or interruption, resume with the same version through
+`publish`, `package` or `snapshot export` as appropriate. Keep the journal
+in place. It defaults to `~/.kitchen/azurerm-exports`. Set `export_journal_directory` to use a shared
 directory with file locking when different runners operate on the same source
 or destination. Coordinate version reservations with external Gallery writers.
 If Azure's response was lost and the version is still missing, Kitchen keeps
@@ -458,6 +493,81 @@ remove owned resources without Gallery access. Kitchen then checks the version
 again before reporting success. Restore read access if this check fails.
 A completed journal cannot republish a replacement VM or recreate a deleted
 version. Choose a fresh version for a new build.
+
+### Check a published version
+
+```sh
+kitchen publish status INSTANCE --artifact-id="$GALLERY_VERSION_ID" --json
+```
+
+The status command reads provisioning, regional replication, exclusion from
+`latest`, and Gallery sharing mode. It works after the source VM has been
+destroyed. If the parent Gallery is inaccessible or omits
+sharing permissions, visibility remains unknown. Private mode uses Azure RBAC,
+so the Gallery owner manages access.
+The scan status is unknown because the Gallery version provides no machine
+scan evidence.
+
+## Build and validate images with Azure VM Image Builder
+
+For repeatable Linux image builds, use the
+[Azure VM Image Builder example](examples/image-builder-linux.json) with a
+pinned source Gallery version. It runs your customisation and validation
+commands in Azure and distributes the image only after validation succeeds.
+The output is a new exact version, excluded from `latest`.
+
+Deploy the template to an Image Builder resource group. Provide an existing
+user-assigned managed identity, an Image Builder-compatible subnet, a readable
+generalised Linux source version and an unused destination version in a
+compatible private Gallery image definition. Grant the identity only the
+source read, destination write and network permissions needed by Image
+Builder. Pass `targetRegions` as an array of objects such as
+`[{"name":"westeurope","replicaCount":1}]`. Provide non-empty
+`customizationCommands` and `validationCommands` arrays of shell commands.
+Keep credentials out of those commands. Supply the template parameters via
+an ARM parameter file. Both `sourceVersion` and `destinationVersion` take an
+object like this example. Provide distinct versions. ARM validates all three
+integer components before deployment and builds each full version ID.
+
+```json
+{
+  "subscriptionId": "00000000-1111-2222-3333-444444444444",
+  "resourceGroup": "images",
+  "gallery": "private_gallery",
+  "image": "jammy",
+  "major": 1,
+  "minor": 2,
+  "patch": 3
+}
+```
+
+```sh
+az deployment group create --resource-group "$BUILD_GROUP" \
+  --template-file examples/image-builder-linux.json --parameters @image-build.parameters.json
+az image builder run --resource-group "$BUILD_GROUP" --name "$TEMPLATE_NAME"
+az image builder show --resource-group "$BUILD_GROUP" --name "$TEMPLATE_NAME" --query lastRunStatus
+az image builder show-runs --resource-group "$BUILD_GROUP" \
+  --name "$TEMPLATE_NAME" --output-name gallery
+```
+
+Confirm the run output’s artifact ID matches the requested destination exactly.
+After the run succeeds, use that version as `driver.image_id` on
+a fresh Kitchen instance once replication completes.
+Enable `trusted_launch: true` when the image and VM size support it, and
+`encryption_at_host: true` when the size and subscription support it. The
+export workflow above currently supports Standard-security source VMs.
+
+To assess a candidate with Microsoft Defender for Cloud, deploy a validation
+VM from the exact Gallery version in a subscription with Defender CSPM or
+Defender for Servers Plan 2 and agentless machine scanning enabled. Allow up
+to 24 hours for the scheduled scan. Record the VM assessment against the
+exact image version before promoting it. Image Builder's in-guest checks run
+during the build and can block distribution. Defender findings belong to the
+validation VM.
+
+- [Azure VM Image Builder template reference](https://learn.microsoft.com/en-us/azure/virtual-machines/linux/image-builder-json)
+- [Azure Trusted Launch](https://learn.microsoft.com/en-us/azure/virtual-machines/trusted-launch/)
+- [Microsoft Defender agentless scanning](https://learn.microsoft.com/en-us/azure/defender-for-cloud/enable-agentless-scanning-vms)
 
 ## Other commands
 

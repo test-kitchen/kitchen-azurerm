@@ -296,6 +296,9 @@
                 "[concat('Microsoft.Network/networkInterfaces/', variables('nicName'))]"
             ],
             "properties": {
+                <%- if security_profile_json -%>
+                "securityProfile": <%= security_profile_json %>,
+                <%- end -%>
                 "hardwareProfile": {
                     "vmSize": "[variables('vmSize')]"
                 },

@@ -1,0 +1,133 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "languageVersion": "2.0",
+  "contentVersion": "1.0.0.0",
+  "definitions": {
+    "galleryVersion": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "subscriptionId": {
+          "type": "string",
+          "minLength": 36,
+          "maxLength": 36
+        },
+        "resourceGroup": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gallery": {
+          "type": "string",
+          "minLength": 1
+        },
+        "image": {
+          "type": "string",
+          "minLength": 1
+        },
+        "major": {
+          "type": "int",
+          "minValue": 0,
+          "maxValue": 2147483647
+        },
+        "minor": {
+          "type": "int",
+          "minValue": 0,
+          "maxValue": 2147483647
+        },
+        "patch": {
+          "type": "int",
+          "minValue": 0,
+          "maxValue": 2147483647
+        }
+      }
+    }
+  },
+  "parameters": {
+    "templateName": {
+      "type": "string",
+      "minLength": 1
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]"
+    },
+    "identityId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "subnetId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "targetRegions": {
+      "type": "array",
+      "minLength": 1
+    },
+    "customizationCommands": {
+      "type": "array",
+      "minLength": 1
+    },
+    "validationCommands": {
+      "type": "array",
+      "minLength": 1
+    },
+    "sourceVersion": {
+      "$ref": "#/definitions/galleryVersion"
+    },
+    "destinationVersion": {
+      "$ref": "#/definitions/galleryVersion"
+    }
+  },
+  "resources": {
+    "imageBuilder": {
+      "type": "Microsoft.VirtualMachineImages/imageTemplates",
+      "apiVersion": "2024-02-01",
+      "name": "[parameters('templateName')]",
+      "location": "[parameters('location')]",
+      "identity": {
+        "type": "UserAssigned",
+        "userAssignedIdentities": {
+          "[parameters('identityId')]": {}
+        }
+      },
+      "properties": {
+        "source": {
+          "type": "SharedImageVersion",
+          "imageVersionId": "[resourceId(parameters('sourceVersion').subscriptionId, parameters('sourceVersion').resourceGroup, 'Microsoft.Compute/galleries/images/versions', parameters('sourceVersion').gallery, parameters('sourceVersion').image, format('{0}.{1}.{2}', parameters('sourceVersion').major, parameters('sourceVersion').minor, parameters('sourceVersion').patch))]"
+        },
+        "vmProfile": {
+          "vnetConfig": {
+            "subnetId": "[parameters('subnetId')]"
+          }
+        },
+        "customize": [
+          {
+            "type": "Shell",
+            "name": "CustomizeLinuxImage",
+            "inline": "[parameters('customizationCommands')]"
+          }
+        ],
+        "validate": {
+          "continueDistributeOnFailure": false,
+          "sourceValidationOnly": false,
+          "inVMValidations": [
+            {
+              "type": "Shell",
+              "name": "ValidateLinuxImage",
+              "inline": "[parameters('validationCommands')]"
+            }
+          ]
+        },
+        "distribute": [
+          {
+            "type": "SharedImage",
+            "galleryImageId": "[resourceId(parameters('destinationVersion').subscriptionId, parameters('destinationVersion').resourceGroup, 'Microsoft.Compute/galleries/images/versions', parameters('destinationVersion').gallery, parameters('destinationVersion').image, format('{0}.{1}.{2}', parameters('destinationVersion').major, parameters('destinationVersion').minor, parameters('destinationVersion').patch))]",
+            "runOutputName": "gallery",
+            "excludeFromLatest": true,
+            "targetRegions": "[parameters('targetRegions')]"
+          }
+        ]
+      }
+    }
+  }
+}

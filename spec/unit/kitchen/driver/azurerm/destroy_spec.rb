@@ -52,6 +52,105 @@ RSpec.describe Kitchen::Driver::Azurerm, "#destroy" do
     end
   end
 
+  describe "pending publication cleanup" do
+    let(:group_id) { "/subscriptions/#{state[:subscription_id]}/resourceGroups/#{state[:azure_resource_group_name]}" }
+    let(:source) { "#{group_id}/providers/Microsoft.Compute/virtualMachines/#{state[:vm_name]}" }
+    let(:disk) { "#{group_id}/providers/Microsoft.Compute/disks/original-os" }
+    let(:vm) do
+      { "id" => source.upcase, "properties" => {
+        "vmId" => "original-vm", "storageProfile" => { "osDisk" => { "managedDisk" => { "id" => disk.upcase } } }
+      } }
+    end
+
+    before do
+      state.merge!(publication_cleanup_pending: true, instance_session_id: "session", azure_vm_id: "original-vm", azure_os_disk_id: disk)
+      allow(arm_client).to receive(:export_request).with(:get, source) do
+        Kitchen::Driver::Azure::Http::Response.new(200, JSON.generate(vm), {})
+      end
+    end
+
+    def expect_refusal
+      original = state.dup
+      expect { driver.destroy(state) }.to raise_error(Kitchen::UserError)
+      expect(state).to eq(original)
+      expect(arm_client).not_to have_received(:create_deployment)
+      expect(arm_client).not_to have_received(:delete_resource_group)
+    end
+
+    [true, false].each do |empty_group|
+      context "with destroy_resource_group_contents set to #{empty_group}" do
+        let(:config) do
+          {
+            explicit_resource_group_name: state[:azure_resource_group_name],
+            destroy_explicit_resource_group: !empty_group,
+            destroy_resource_group_contents: empty_group,
+          }
+        end
+
+        it "refuses a replacement VM at the original resource ID" do
+          vm["properties"]["vmId"] = "replacement"
+          expect_refusal
+        end
+
+        it "refuses a different OS disk even when the VM is unchanged" do
+          vm.dig("properties", "storageProfile", "osDisk", "managedDisk")["id"] = "#{disk}-other"
+          expect_refusal
+        end
+
+        it "permits the configured cleanup for a confirmed VM and disk" do
+          driver.destroy(state)
+          expect(arm_client).to have_received(:export_request).with(:get, source).once
+          if empty_group
+            expect(arm_client).to have_received(:create_deployment).once
+            expect(arm_client).not_to have_received(:delete_resource_group)
+          else
+            expect(arm_client).to have_received(:delete_resource_group).once
+          end
+        end
+      end
+    end
+
+    it "refuses a response from a different ARM resource" do
+      vm["id"] = "#{source}-other"
+      expect_refusal
+    end
+
+    it "refuses missing managed disk evidence" do
+      vm["properties"].delete("storageProfile")
+      expect_refusal
+    end
+
+    it "refuses a denied or missing VM without leaking the provider response" do
+      [403, 404].each do |status|
+        allow(arm_client).to receive(:export_request).and_raise(Kitchen::Driver::Azure::OperationError.new("sensitive", status: status))
+        expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /cleanup/) do |error|
+          expect(error.message).not_to include("sensitive")
+          expect(error.cause).to be_nil
+        end
+      end
+      expect(arm_client).not_to have_received(:delete_resource_group)
+      expect(state[:publication_cleanup_pending]).to be(true)
+    end
+
+    it "does not fall back to configuration when the saved cloud or identity is incomplete" do
+      %i{azure_environment subscription_id azure_vm_id azure_os_disk_id instance_session_id}.each do |key|
+        saved = state.delete(key)
+        expect_refusal
+        state[key] = saved
+      end
+    end
+
+    context "when an explicit group could otherwise be deleted as an orphan" do
+      let(:config) { { explicit_resource_group_name: "explicit" } }
+
+      it "refuses a partial state file" do
+        state.delete(:server_id)
+        state.delete(:azure_resource_group_name)
+        expect_refusal
+      end
+    end
+  end
+
   describe "the ordinary case" do
     it "deletes the resource group" do
       driver.destroy(state)

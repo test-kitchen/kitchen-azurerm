@@ -30,11 +30,15 @@ module Kitchen
           @restore_connection = restore_connection
         end
 
-        def run
-          unless @source_id.match?(%r{\A/subscriptions/[\da-f-]{36}/resourceGroups/[\w.()-]+/providers/Microsoft\.Compute/virtualMachines/[\w.-]+\z}i) &&
-              !@source_id.split("/").intersect?(%w{. ..})
+        def self.validate_source_id!(id)
+          unless id.match?(%r{\A/subscriptions/[\da-f-]{36}/resourceGroups/[\w.()-]+/providers/Microsoft\.Compute/virtualMachines/[\w.-]+\z}i) &&
+              !id.split("/").intersect?(%w{. ..})
             raise Kitchen::UserError, "Invalid Azure VM resource ID in Kitchen state"
           end
+        end
+
+        def run
+          self.class.validate_source_id!(@source_id)
 
           timeout = Integer(@config.fetch(:export_timeout).to_s, 10, exception: false)
           raise Kitchen::UserError, "export_timeout must be a positive number of seconds" unless timeout && timeout > 0
@@ -73,6 +77,10 @@ module Kitchen
 
         def run_attempt
           bind_resources
+          if record && record["identity"] && record.dig("identity", "mode") != @identity.evidence.fetch("mode")
+            raise Kitchen::UserError, "Resume with the original export command. Package and verified publication require separate versions"
+          end
+
           existing = !!record
           begin_attempt unless existing
           resources = ExportResources.new(@session, @source_group)

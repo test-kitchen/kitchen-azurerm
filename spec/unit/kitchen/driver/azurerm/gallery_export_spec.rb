@@ -824,4 +824,44 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
     @resources[VERSION].dig("properties", "publishingProfile", "targetRegions").pop
     expect { export }.to raise_error(Kitchen::UserError, /no longer ready/)
   end
+
+  context "when Core requests verified publication" do
+    let(:verified) do
+      source_state.merge(subscription_id: SUBSCRIPTION, azure_environment: "Azure", azure_resource_group_name: "build",
+        vm_name: "source", server_id: "test", last_action: "verify", last_action_id: "verified")
+    end
+    let(:driver) { build_driver(**config) }
+
+    before do
+      allow(driver).to receive(:status_arm_client).and_return(client)
+      @power = "stopped"
+    end
+
+    it "cannot promote a snapshot export even after a successful verification" do
+      expect(driver.package(verified.merge(last_action: "create"))).to eq(VERSION)
+      @calls.clear
+      expect { driver.publish(verified) }.to raise_error(Kitchen::UserError, /separate versions/)
+      expect(@calls).to be_empty
+    end
+
+    it "permits a retry only for the original session and verification" do
+      @lose_response = true
+      expect { driver.publish(verified) }.to raise_error(Kitchen::UserError, /interrupted/)
+      expect { driver.package(verified) }.to raise_error(Kitchen::UserError, /separate versions/)
+      expect(driver.publish(verified)).to eq(VERSION)
+      expect(driver.publish(verified)).to eq(VERSION)
+      @calls.clear
+      expect { driver.publish(verified.merge(last_action_id: "reverified")) }.to raise_error(Kitchen::UserError, /original export session/)
+      expect { driver.publish(verified.merge(instance_session_id: "new")) }.to raise_error(Kitchen::UserError, /original export session/)
+      expect(@calls).to be_empty
+    end
+
+    it "does not hand off an interrupted publication after re-verification" do
+      @lose_response = true
+      expect { driver.publish(verified) }.to raise_error(Kitchen::UserError, /interrupted/)
+      expect { driver.publish(verified.merge(last_action_id: "new")) }.to raise_error(Kitchen::UserError, /original export session/)
+      expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION, VERSION)
+      expect(writes.count { |method, id| method == :put && id == VERSION }).to eq(1)
+    end
+  end
 end
