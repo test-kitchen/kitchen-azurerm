@@ -93,6 +93,7 @@ Ruby standard library. The pieces live under `lib/kitchen/driver/azure/`:
 | `token_provider.rb` | Acquires and caches access tokens: workload identity federation, service principal, managed identity, or `az login`. |
 | `arm_client.rb` | Authenticated ARM requests and operation URL checks. |
 | `http.rb` | A small `Net::HTTP` wrapper that separates transient network failures from real API errors. |
+| `image_publishing.rb` and `gallery_release_status.rb` | Core hooks and read-only reporting of exact Gallery versions. |
 | `gallery_export.rb` | Coordinates capture, source restoration, guest preparation, publication and cleanup. |
 | `export_session.rb` and `export_permissions.rb` | Validate reads, manage wait times and check effective permissions. |
 | `source_capture.rb` and `source_connection.rb` | Check source identity, snapshot its OS disk and restore power and transport. |

@@ -98,7 +98,11 @@ Keep each suite focused on one behaviour.
 
 Follow the [Gallery export guide](../README.md#export-to-azure-compute-gallery)
 with a test subscription and an unused version in a private Gallery. Export
-a provisioned instance and confirm the source is still usable. Destroy the
+a provisioned instance and confirm the source is still usable. Configure
+the destination before creation. Compare the saved VM and disk IDs with
+Azure, interrupt a capture, then resume with the same version. Verify that
+the original power state and a fresh SSH connection are restored. Confirm
+regional exclusion and sharing again after cleanup. Destroy the
 source and check private sharing, exclusion from latest and replication of
 the exact version in Azure. Check that no temporary resources remain.
 
@@ -108,3 +112,20 @@ Use `kitchen create` and inspect the guests before any convergence. Ordinary
 installed software and a unique build marker survived. Check distinct machine
 IDs and SSH host keys, successful new credentials and rejection of the build
 credential. Destroy both consumers and confirm the version still exists.
+
+On a Core build with publication support, repeat with a separate unused
+version. Check the source VM and disk IDs during pending cleanup. Confirm a
+denied VM read preserves Kitchen state and leaves the group untouched. Restore
+read access before retrying cleanup. Check
+`kitchen publish status INSTANCE --artifact-id=VERSION_ID --json`
+after source destruction. Verify the target regions, exclusion, sharing and
+unknown scan status. Confirm that loss of parent Gallery access preserves
+version evidence without claiming private visibility.
+
+Use the [Image Builder example](../README.md#build-and-validate-images-with-azure-vm-image-builder)
+with the pinned version. A failing validation must produce no new version.
+For a successful run, compare the exact output ID, check replication and
+inspect a fresh consumer before convergence. Test Trusted Launch and host
+encryption on a compatible VM and inspect the effective security profile.
+Where Defender is enabled, record the validation VM and its exact candidate
+version with the assessment. Destroy all test VMs.
