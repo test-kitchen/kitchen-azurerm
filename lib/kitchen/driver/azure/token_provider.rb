@@ -220,14 +220,14 @@ module Kitchen
         # @return [Array(String, Integer)]
         # @raise [OperationError] if the CLI is missing or not signed in.
         def fetch_token
-          stdout, stderr, status = Open3.capture3(
+          stdout, _stderr, status = Open3.capture3(
             "az", "account", "get-access-token",
             "--resource", environment.token_audience,
             "--output", "json"
           )
 
           unless status.success?
-            raise OperationError.new("Could not acquire an Azure access token via `az account get-access-token`. Run `az login` first. (#{stderr.strip})")
+            raise OperationError.new("Could not acquire an Azure access token via `az account get-access-token`. Run `az login` first.")
           end
 
           payload = JSON.parse(stdout)

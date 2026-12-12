@@ -2,6 +2,8 @@ require "kitchen"
 
 require_relative "azure_credentials"
 require_relative "azure/errors"
+require_relative "azure/gallery_export"
+require_relative "azure/source_connection"
 require_relative "azurerm_version"
 require "securerandom" unless defined?(SecureRandom)
 require "base64" unless defined?(Base64)
@@ -316,7 +318,41 @@ module Kitchen
           raise operation_error
         end
 
+        unless config[:export_gallery_version_id].to_s.empty?
+          source = virtual_machine_id(state[:subscription_id], state[:azure_resource_group_name], state[:vm_name])
+          Azure::ExportIdentity.record!(arm_client, state, source)
+        end
         state[:hostname] = resolve_hostname(state, deployment_parameters["nicName"])
+      end
+
+      default_config :export_gallery_version_id, nil
+      default_config :export_prepare_script, nil
+      default_config :export_replication_regions, nil
+      default_config :export_timeout, 3600
+      default_config(:export_journal_directory) do |_config|
+        File.expand_path("~/.kitchen/azurerm-exports")
+      end
+
+      # Publishes an existing instance as a private Gallery image version.
+      #
+      # @param state [Hash] persisted state of the instance to export.
+      # @return [String] the exact Gallery version ARM ID.
+      def package(state)
+        source = %i{subscription_id azure_environment azure_resource_group_name vm_name}.to_h do |key|
+          value = state[key]
+          raise Kitchen::UserError, "Azure export requires persisted VM state (missing #{key})" if value.to_s.empty?
+
+          [key, value]
+        end
+        client = status_arm_client(state)
+        Azure::GalleryExport.new(
+          client: client,
+          identity: Azure::ExportIdentity.new(state),
+          source_id: virtual_machine_id(source[:subscription_id], source[:azure_resource_group_name], source[:vm_name]),
+          config: config,
+          logger: logger,
+          restore_connection: Azure::SourceConnection.new(client, instance, state, config)
+        ).run
       end
 
       # Settings the driver cannot supply a default for, and what they are.
@@ -1037,6 +1073,8 @@ module Kitchen
         end
 
         state.delete(:server_id)
+        state.delete(:azure_vm_id)
+        state.delete(:azure_os_disk_id)
         state.delete(:hostname)
         state.delete(:username)
         state.delete(:password)
@@ -1068,9 +1106,11 @@ module Kitchen
       # @param state [Hash] the instance state.
       # @return [Azure::ArmClient]
       def status_arm_client(state)
-        @arm_client ||= Kitchen::Driver::AzureCredentials.new(
-          subscription_id: status_subscription_id(state),
-          environment: state[:azure_environment] || config[:azure_environment]
+        subscription_id = status_subscription_id(state)
+        environment = state[:azure_environment] || config[:azure_environment]
+        @status_clients ||= {}
+        @status_clients[[subscription_id, environment]] ||= Kitchen::Driver::AzureCredentials.new(
+          subscription_id: subscription_id, environment: environment
         ).arm_client
       end
 

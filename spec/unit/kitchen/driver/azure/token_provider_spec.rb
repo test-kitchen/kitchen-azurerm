@@ -240,10 +240,12 @@ RSpec.describe "Azure token providers" do
     end
 
     it "tells the user to sign in when the CLI is not signed in" do
-      allow(Open3).to receive(:capture3).and_return(["", "Please run 'az login'", failure])
+      allow(Open3).to receive(:capture3).and_return(["", "Please run 'az login' private-cli-output", failure])
 
       expect { provider.access_token }
-        .to raise_error(Kitchen::Driver::Azure::OperationError, /Run `az login` first/)
+        .to raise_error(Kitchen::Driver::Azure::OperationError, /Run `az login` first/) { |error|
+          expect(error.message).not_to include("private-cli-output")
+        }
     end
 
     it "explains when the CLI is not installed" do

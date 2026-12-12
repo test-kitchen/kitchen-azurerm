@@ -48,7 +48,9 @@ module Kitchen
         #   @return [Integer]
         # @!attribute [r] body
         #   @return [String]
-        Response = Struct.new(:status, :body) do
+        # @!attribute [r] headers
+        #   @return [Hash{String => String}]
+        Response = Struct.new(:status, :body, :headers) do
           # @return [Boolean] whether the status is in the 2xx range.
           def success?
             status.between?(200, 299)
@@ -72,16 +74,17 @@ module Kitchen
         # @param url [String] absolute URL.
         # @param headers [Hash{String => String}] request headers.
         # @param body [String, nil] request body, already encoded.
+        # @param retry_writes [Boolean] allow Net::HTTP to retry idempotent writes.
         # @return [Response]
         # @raise [TransientError] on a network failure worth retrying.
-        def self.request(method:, url:, headers: {}, body: nil)
+        def self.request(method:, url:, headers: {}, body: nil, retry_writes: true)
           uri = URI.parse(url)
           request = request_class(method).new(uri)
           headers.each { |name, value| request[name] = value }
           request.body = body if body
 
-          response = perform(uri, request)
-          Response.new(response.code.to_i, response.body.to_s)
+          response = perform(uri, request, retry_writes:)
+          Response.new(response.code.to_i, response.body.to_s, response.to_hash.transform_values(&:first))
         rescue *TRANSIENT_ERRORS => e
           raise TransientError, "#{e.class}: #{e.message}"
         end
@@ -90,9 +93,10 @@ module Kitchen
         #
         # @param uri [URI]
         # @param request [Net::HTTPRequest]
+        # @param retry_writes [Boolean]
         # @return [Net::HTTPResponse]
         # @api private
-        def self.perform(uri, request)
+        def self.perform(uri, request, retry_writes:)
           proxy = proxy_for(uri)
           http = if proxy
                    Net::HTTP.new(uri.host, uri.port, proxy.host, proxy.port, proxy.user, proxy.password)
@@ -106,6 +110,7 @@ module Kitchen
           http.use_ssl = uri.scheme == "https"
           http.open_timeout = OPEN_TIMEOUT
           http.read_timeout = READ_TIMEOUT
+          http.max_retries = 0 unless retry_writes || %w{GET HEAD}.include?(request.method)
           http.start { |connection| connection.request(request) }
         end
 

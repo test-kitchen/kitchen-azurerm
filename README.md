@@ -27,6 +27,7 @@ please raise an issue.
 - [Quick start](#quick-start)
 - [Authentication](#authentication)
 - [Configuration reference](#configuration-reference)
+- [Export to Azure Compute Gallery](#export-to-azure-compute-gallery)
 - [Other commands](#other-commands)
 - [Common setups](#common-setups)
 - [Finding an image URN](#finding-an-image-urn)
@@ -359,6 +360,104 @@ warning and ignores them.
 | `os_type` | Only ever applied to `image_url` deployments. |
 | `existing_storage_account_blob_url` | OS disks are no longer placed in a storage account you supply. |
 | `existing_storage_account_container` | As above. |
+
+## Export to Azure Compute Gallery
+
+Export a provisioned Canonical Ubuntu 22.04 LTS Gen2 x64 Marketplace VM with
+Standard security, one persistent managed OS disk, and platform-managed
+encryption. Create a private **Generalized** Linux Gen2 x64 image definition
+with Standard security in an Azure Compute Gallery outside the source resource
+group. Reserve a fresh version in that definition for each export.
+Kitchen requires Azure to confirm private sharing explicitly. If the Gallery
+does not report a permission or reports conflicting sharing settings, export
+stops before submitting a version. Regional inclusion in `latest` also prevents
+handoff, even when the global setting excludes the version.
+
+Set `export_gallery_version_id` **before creating the source**. Kitchen records
+the Azure VM unique ID and managed OS disk ID at creation and checks both
+again before capture and handoff. Recreate older instances before starting
+a new export. An older journal can still restore the source, reconcile a
+submitted version and clean up owned resources. If Kitchen cannot prove
+which guest checks ran, inspect any submitted version and use a fresh version
+for the next attempt.
+
+| Export setting | Default | Purpose |
+| --- | --- | --- |
+| `export_gallery_version_id` | Required for export | Full resource ID of an unused version. |
+| `export_prepare_script` | Required for export | Project-owned Bash script to clean the copy. |
+| `export_replication_regions` | Source region | Additional Azure region names. |
+| `export_timeout` | `3600` | Polling budget in seconds. Source recovery can take additional time. |
+| `export_journal_directory` | `~/.kitchen/azurerm-exports` | Persistent directory shared by trusted runners. |
+
+```yaml
+driver:
+  name: azurerm
+  export_gallery_version_id: /subscriptions/SUBSCRIPTION/resourceGroups/IMAGE_GROUP/providers/Microsoft.Compute/galleries/GALLERY/images/IMAGE/versions/1.0.0
+  export_prepare_script: scripts/prepare-image.sh
+  export_replication_regions: [eastus, westus]
+  export_timeout: 3600
+```
+
+Set `export_prepare_script` to a project-owned Bash script relative to the
+Kitchen project. Kitchen runs it as root via Azure Managed Run Command on an
+isolated disposable copy. The script must exit successfully after removing the
+build account and its access, removing SSH host keys, resetting the machine ID,
+and clearing cloud-init and Azure provisioning state. Remove application
+credentials and other build-specific data from the copy before handing it off.
+The script runs with Bash error and pipeline checks enabled. Remove the build
+account’s SSH keys and Azure provisioning data, including `/var/lib/waagent/ovf-env.xml`.
+See [Microsoft’s Linux deprovisioning guidance](https://learn.microsoft.com/en-us/azure/virtual-machines/generalize).
+Keep secrets out of the script because Azure stores its contents in the Run
+Command resource. The script receives `KITCHEN_EXPORT_BUILD_USER`.
+
+`export_replication_regions` defaults to the source region. Kitchen always
+includes the source region when extra regions are configured. `export_timeout`
+sets the polling budget. Source recovery has at least 120 seconds after an interruption.
+
+The export principal needs resource-group-scoped access to read power and
+network state, gracefully stop and start the original VM, manage the temporary
+snapshot, disk, VM and network resources, run the preparation command, and
+deallocate and generalise the capture VM. On the destination resource group it
+needs Gallery, definition and version reads, version write, and ARM operation
+status reads. It needs permission to list its effective actions for both
+groups. Azure still evaluates deny assignments, policies and quotas when it
+processes the requests. The Gallery's RBAC grants also apply to the new version.
+[Permissions and asynchronous operations](https://learn.microsoft.com/azure/azure-resource-manager/management/async-operations#permission-for-tracking-async-status)
+
+With Test Kitchen 4.2.1, run `kitchen package INSTANCE` with an exact
+instance name. Core builds exposing `kitchen snapshot export INSTANCE` use the
+same driver hook. Kitchen prints the exact Gallery version ID and this command
+once Azure acknowledges publication.
+
+```sh
+az sig image-version show --ids VERSION_RESOURCE_ID --expand ReplicationStatus
+```
+
+Wait for Kitchen to report readiness after regional replication, restoration of
+a running source and cleanup. Kitchen leaves stopped and deallocated sources
+in their original power state. It excludes the version from `latest` and
+leaves it in the Gallery after `kitchen destroy`. Use the printed version ID
+as `driver.image_id` on a fresh Kitchen instance with fresh SSH
+credentials.
+
+Repeat the same command and version after a timeout or interruption to resume
+the recorded export. Keep the journal in place. It defaults to
+`~/.kitchen/azurerm-exports`. Set `export_journal_directory` to use a shared
+directory with file locking when different runners operate on the same source
+or destination. Coordinate version reservations with external Gallery writers.
+If Azure's response was lost and the version is still missing, Kitchen keeps
+the attempt pending until Azure reports an outcome. When Azure explicitly
+throttles a write, wait for the reported delay and repeat the same export.
+If Kitchen restored the source without confirming a snapshot, repeat the
+same export to finish cleanup, then choose a fresh version. To publish another
+artifact after a completed attempt, configure an unused version. The Gallery
+owner manages sharing and retirement.
+
+Keep journals writable only by trusted runners. An interrupted cleanup can
+remove owned resources without Gallery access. Kitchen then checks the version
+again before reporting success. Restore read access if this check fails.
+A completed journal cannot republish a replacement VM or recreate a deleted
+version. Choose a fresh version for a new build.
 
 ## Other commands
 

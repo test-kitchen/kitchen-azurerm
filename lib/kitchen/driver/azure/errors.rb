@@ -26,20 +26,25 @@ module Kitchen
         #   response arrived, as the token providers do.
         attr_reader :status
 
+        # @return [Hash] response headers, using lower-case names.
+        attr_reader :headers
+
         # @param message [String] human-readable summary.
         # @param status [Integer, nil] HTTP status code, when there was one.
         # @param body [Hash] parsed ARM error body.
-        def initialize(message, status: nil, body: {})
+        # @param headers [Hash] response headers.
+        def initialize(message, status: nil, body: {}, headers: {})
           super(message)
           @status = status
           @body = body
+          @headers = headers
         end
 
         # The Azure error code, when ARM supplied one.
         #
         # @return [String, nil] e.g. +"DeploymentActive"+.
         def code
-          body.is_a?(Hash) ? body.dig("error", "code") : nil
+          body.is_a?(Hash) && body["error"].is_a?(Hash) ? body.dig("error", "code") : nil
         end
 
         # Azure's own explanation, when ARM supplied one.
@@ -50,9 +55,12 @@ module Kitchen
         #
         # @return [String, nil]
         def detail
-          body.is_a?(Hash) ? body.dig("error", "message") : nil
+          body.is_a?(Hash) && body["error"].is_a?(Hash) ? body.dig("error", "message") : nil
         end
       end
+
+      # A terminal export failure after which owned temporary resources may be cleaned up.
+      class ExportFailed < Kitchen::UserError; end
 
       # Raised when a request could not be completed and is worth retrying:
       # timeouts, resets, DNS failures and the like.
