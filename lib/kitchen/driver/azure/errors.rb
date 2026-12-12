@@ -44,7 +44,7 @@ module Kitchen
         #
         # @return [String, nil] e.g. +"DeploymentActive"+.
         def code
-          body.is_a?(Hash) ? body.dig("error", "code") : nil
+          body.is_a?(Hash) && body["error"].is_a?(Hash) ? body.dig("error", "code") : nil
         end
 
         # Azure's own explanation, when ARM supplied one.
@@ -55,7 +55,7 @@ module Kitchen
         #
         # @return [String, nil]
         def detail
-          body.is_a?(Hash) ? body.dig("error", "message") : nil
+          body.is_a?(Hash) && body["error"].is_a?(Hash) ? body.dig("error", "message") : nil
         end
       end
 

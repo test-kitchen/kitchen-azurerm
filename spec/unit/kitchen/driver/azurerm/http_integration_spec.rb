@@ -117,6 +117,18 @@ RSpec.describe Kitchen::Driver::Azurerm, "over HTTP" do
     expect(poll).to have_been_requested.once
   end
 
+  it "rejects unexpected operation URLs before authorisation without exposing their query strings" do
+    client = Kitchen::Driver::AzureCredentials.new(subscription_id:, environment: "Azure").arm_client
+    expect(client.token_provider).not_to receive(:authorization_header)
+    ["http://management.azure.com/status", "https://user@management.azure.com/status",
+     "https://management.azure.com:8443/status", "https://management.azure.com/path?sig=private-token",
+     "https://management.azure.com/path#private-token", "https://management.azure.com/invalid path"].each do |url|
+       expect { client.export_operation(url) }.to raise_error(Kitchen::Driver::Azure::OperationError) { |error|
+         expect(error.message).not_to include("private-token")
+       }
+     end
+  end
+
   describe "#destroy" do
     let(:state) do
       { uuid: "abc123", server_id: "vmabc123", azure_resource_group_name: "kitchen-rg",
@@ -138,5 +150,25 @@ RSpec.describe Kitchen::Driver::Azurerm, "over HTTP" do
       template = JSON.parse(body).dig("properties", "template")
       template.is_a?(Hash) && template["resources"].is_a?(Array)
     end
+  end
+
+  it "records the unique VM and managed OS disk at creation for export" do
+    driver = build_driver(subscription_id:, location: "eastus2", export_gallery_version_id: "configured")
+    disk = "#{arm}/resourceGroups/build/providers/Microsoft.Compute/disks/source-os".delete_prefix("https://management.azure.com")
+    stub_request(:get, %r{/virtualMachines/[^/?]+\?}).to_return do |request|
+      properties = { "vmId" => "original-vm", "storageProfile" => { "osDisk" => { "managedDisk" => { "id" => disk } } } }
+      { status: 200, body: JSON.generate({ "id" => request.uri.path, "properties" => properties }) }
+    end
+    driver.create(state)
+    expect(state).to include(azure_vm_id: "original-vm", azure_os_disk_id: disk)
+  end
+
+  it "separates cached status clients by persisted cloud and subscription" do
+    saved = { subscription_id: subscription_id, azure_environment: "Azure" }
+    public_client = driver.status_arm_client(saved)
+    expect(driver.status_arm_client(saved)).to equal(public_client)
+    government = driver.status_arm_client(saved.merge(azure_environment: "AzureUSGovernment"))
+    expect(government.environment.resource_manager_url).to eq("https://management.usgovcloudapi.net")
+    expect(driver.status_arm_client(saved.merge(subscription_id: "other")).subscription_id).to eq("other")
   end
 end

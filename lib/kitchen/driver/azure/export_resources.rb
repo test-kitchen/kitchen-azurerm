@@ -5,9 +5,16 @@ module Kitchen
       class ExportResources
         DISK_API = "2025-01-02".freeze
 
-        def initialize(source_group, export_id)
+        TAG = "kitchen-export-id".freeze
+
+        extend Forwardable
+        def_delegators :@session, :get, :record, :save, :observed, :wait_for
+
+        def initialize(session, source_group)
+          @session = session
+          @operations = session.operations
           @source_group = source_group
-          @export_id = export_id
+          @export_id = session.record.fetch("id")
         end
 
         def id(kind)
@@ -57,7 +64,84 @@ module Kitchen
                                                             "properties" => { "deleteOption" => "Detach", "primary" => true } }] })
         end
 
+        def tags
+          { TAG => record.fetch("id") }
+        end
+
+        def owned?(resource)
+          resource && resource.dig("tags", TAG) == @export_id
+        end
+
+        def assert_owned!(resource, id)
+          raise Kitchen::UserError, "Azure export ownership cannot be confirmed for #{id}" unless owned?(resource)
+        end
+
+        def assert_owned_vm!
+          vm = id(:vm)
+          assert_owned!(get(vm), vm)
+        end
+
+        def ensure_resource(kind, properties)
+          id = id(kind)
+          api = api(kind)
+          unless record.dig("operations", id)
+            raise ExportFailed, "Azure export resource name collision: #{id}" if get(id, api_version: api)
+
+            save("resources" => record.fetch("resources") | [kind.to_s])
+          end
+          body = { "location" => record.fetch("location"), "tags" => tags, "properties" => properties }
+          @operations.submit(id, :put, id, api_version: api, body:, headers: { "If-None-Match" => "*" })
+          wait_for("provisioning of #{kind}") do
+            ready = @operations.poll(id)
+            resource = get(id, api_version: api)
+            if resource
+              assert_owned!(resource, id)
+              state = resource.dig("properties", "provisioningState")
+              observed("#{kind} #{state}") if %w{Creating Updating Succeeded Failed Canceled Cancelled}.include?(state)
+              if ExportSession::TERMINAL_STATES.include?(state)
+                @operations.remember(id, { "accepted" => true, "done" => true, "failed" => state })
+                raise ExportFailed, "Azure could not provision #{kind}: #{state}"
+              end
+
+              if state == "Succeeded" && ready
+                @operations.remember(id, { "accepted" => true, "done" => true }) unless record.dig("operations", id, "done")
+                true
+              end
+            end
+          end
+        end
+
+        def cleanup
+          record.fetch("resources").reverse_each do |kind|
+            wait_for("cleanup of #{kind}") { remove_resource(kind, id(kind), api(kind)) }
+          end
+        end
+
         private
+
+        def remove_resource(kind, id, api)
+          create = record.dig("operations", id)
+          return true unless create
+          return false unless @operations.poll(id, accept_failure: true)
+
+          current = get(id, api_version: api)
+          deletion = "delete-#{kind}"
+          if current
+            assert_owned!(current, id)
+            state = current.dig("properties", "provisioningState")
+            return false if %w{Creating Updating}.include?(state)
+            return false unless @operations.poll(deletion, accept_failure: true)
+
+            @operations.submit(deletion, :delete, id, api_version: api, allow_repeat: true, allow: [404])
+            false
+          else
+            # A lost PUT response and a missing GET cannot prove Azure did
+            # not accept the resource. Keep it in the recovery journal.
+            return false if !record.dig("operations", id, "done") && !record.dig("operations", deletion)
+
+            @operations.poll(deletion, accept_failure: true, deletion_confirmed: true)
+          end
+        end
 
         def deny_rule(direction)
           {

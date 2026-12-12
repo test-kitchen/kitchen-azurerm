@@ -99,5 +99,12 @@ Keep each suite focused on one behaviour.
 Follow the [Gallery export guide](../README.md#export-to-azure-compute-gallery)
 with a test subscription and an unused version in a private Gallery. Export
 a provisioned instance and confirm the source is still usable. Destroy the
-source and check replication of the exact version in Azure. Boot a fresh
-Kitchen instance from that version with fresh SSH credentials and verify it.
+source and check private sharing, exclusion from latest and replication of
+the exact version in Azure. Check that no temporary resources remain.
+
+Create two instances using that exact `driver.image_id` and distinct new SSH keys.
+Use `kitchen create` and inspect the guests before any convergence. Ordinary
+`kitchen verify` can run the provisioner and mask a broken image. Confirm the
+installed software and a unique build marker survived. Check distinct machine
+IDs and SSH host keys, successful new credentials and rejection of the build
+credential. Destroy both consumers and confirm the version still exists.

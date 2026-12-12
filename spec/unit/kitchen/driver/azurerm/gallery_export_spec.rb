@@ -17,6 +17,8 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
   let(:transient) { Kitchen::Driver::Azure::TransientError }
   let(:client) { instance_double(Kitchen::Driver::Azure::ArmClient, environment:) }
   let(:logger) { instance_spy(Logger) }
+  let(:source_state) { { azure_vm_id: "original-vm-id", azure_os_disk_id: DISK, instance_session_id: "source-session" } }
+  let(:identity) { Kitchen::Driver::Azure::ExportIdentity.new(source_state) }
   let(:connection) { spy("original SSH connection") }
   let(:config) do
     {
@@ -38,6 +40,13 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
   before do
     File.write(config.fetch(:export_prepare_script), "echo fixture\n")
     @clock = 0
+    allow(Kitchen::Driver::Azure::ExportSession).to receive(:new).and_wrap_original do |create, *args|
+      start = @clock
+      session = create.call(*args)
+      allow(session).to(receive(:monotonic).and_wrap_original { |now| now.call + @clock - start })
+      allow(session).to receive(:sleep) { |seconds| @clock += seconds }
+      session
+    end
     @power = "running"
     @calls = []
     @extra_permissions = ["*"]
@@ -66,7 +75,8 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
       @calls << [:poll, OPERATION]
       json(200, { "status" => "Succeeded" })
     end
-    allow(client).to receive(:export_request) do |method, id, **options|
+    allow(client).to receive(:export_request) do |method, id, **options, &dispatch|
+      dispatch&.call
       @calls << [method, id, options]
       case method
       when :get then azure_get(id, options)
@@ -77,11 +87,9 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
     end
   end
 
-  def export
-    candidate = described_class.new(client:, source_id: SOURCE, config:, logger:,
+  def export(source_id = SOURCE)
+    candidate = described_class.new(client:, source_id:, identity:, config:, logger:,
       restore_connection: ->(vm) { connection.call(vm) })
-    allow(candidate).to receive(:monotonic) { @clock }
-    allow(candidate).to receive(:sleep) { |seconds| @clock += seconds }
     candidate.run
   end
 
@@ -217,13 +225,14 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
   end
 
   it "restores the running source after a lost snapshot response and reuses the confirmed copy" do
-    allow(client).to receive(:export_request).with(:put, %r{/snapshots/}, any_args) do |method, id, **options|
+    allow(client).to receive(:export_request).with(:put, %r{/snapshots/}, any_args) do |method, id, **options, &dispatch|
+      dispatch&.call
       @calls << [method, id, options]
       azure_put(id, options.fetch(:body))
       raise transient, "lost snapshot response"
     end
 
-    expect { export }.to raise_error(Kitchen::UserError, /lost snapshot response/)
+    expect { export }.to raise_error(Kitchen::UserError, /Azure connection interrupted/)
     expect(@power).to eq("running")
     expect(export).to eq(VERSION)
     expect(writes.count { |method, id| method == :put && id.include?("/snapshots/") }).to eq(1)
@@ -240,7 +249,7 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
       azure_get(id, options)
     end
 
-    expect { export }.to raise_error(Kitchen::UserError, /snapshot lookup failed/)
+    expect { export }.to raise_error(Kitchen::UserError, /Azure connection interrupted/)
     expect(@power).to eq("running")
     expect { export }.to raise_error(Kitchen::UserError, /safe point/)
     expect(writes.count { |method, id| method == :post && id == "#{SOURCE}/powerOff" }).to eq(1)
@@ -252,7 +261,8 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
   end
 
   it "restores the source even when Azure cannot confirm a snapshot after a lost response" do
-    allow(client).to receive(:export_request).with(:put, %r{/snapshots/}, any_args) do |_, id, **options|
+    allow(client).to receive(:export_request).with(:put, %r{/snapshots/}, any_args) do |_, id, **options, &dispatch|
+      dispatch&.call
       azure_put(id, options.fetch(:body))
       raise transient, "snapshot response lost"
     end
@@ -266,7 +276,7 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
       azure_get(id, options)
     end
 
-    expect { export }.to raise_error(Kitchen::UserError, /snapshot response lost/)
+    expect { export }.to raise_error(Kitchen::UserError, /Azure connection interrupted/)
     expect(@power).to eq("running")
     expect(connection).to have_received(:call).once
     expect { export }.to raise_error(Kitchen::UserError, /safe point/)
@@ -275,7 +285,8 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
 
   it "resubmits a temporary disk creation that Azure explicitly throttled" do
     disk_creates = 0
-    allow(client).to receive(:export_request).with(:put, %r{/disks/}, any_args) do |_, id, **options|
+    allow(client).to receive(:export_request).with(:put, %r{/disks/}, any_args) do |_, id, **options, &dispatch|
+      dispatch&.call
       disk_creates += 1
       raise arm_error.new("throttled", status: 429, headers: { "retry-after" => "17" }) if disk_creates == 1
 
@@ -294,7 +305,8 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
 
   it "waits to retry a shutdown that Azure explicitly throttled" do
     stops = 0
-    allow(client).to receive(:export_request).with(:post, "#{SOURCE}/powerOff", any_args) do |*, **|
+    allow(client).to receive(:export_request).with(:post, "#{SOURCE}/powerOff", any_args) do |*, **, &dispatch|
+      dispatch&.call
       stops += 1
       raise arm_error.new("throttled", status: 429, headers: { "retry-after" => "17" }) if stops == 1
 
@@ -370,7 +382,7 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
 
   it "reconciles the same owned version after a lost publication response" do
     @lose_response = true
-    expect { export }.to raise_error(Kitchen::UserError, /reply lost.*same export/)
+    expect { export }.to raise_error(Kitchen::UserError, /Azure connection interrupted/)
     expect(@resources.keys).to include(VERSION)
     expect(export).to eq(VERSION)
     expect(writes.count { |method, id| method == :put && id == config[:export_gallery_version_id] }).to eq(1)
@@ -394,7 +406,7 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
 
   it "retries failed cleanup and preserves the published version" do
     @deny_delete = true
-    expect { export }.to raise_error(Kitchen::UserError, /cleanup denied/)
+    expect { export }.to raise_error(Kitchen::UserError, /HTTP 403/)
     expect(journal).to include('"acknowledged":true')
     expect(journal).not_to include('"complete":true')
     @deny_delete = false
@@ -405,21 +417,26 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
 
   it "finishes cleanup after replication even when the published version is no longer readable" do
     @deny_delete = true
-    expect { export }.to raise_error(Kitchen::UserError, /cleanup denied/)
+    expect { export }.to raise_error(Kitchen::UserError, /HTTP 403/)
     @deny_delete = false
-    expect(client).not_to receive(:export_request).with(:get, VERSION, any_args)
+    expect(client).to receive(:export_request).with(:get, VERSION, any_args) do
+      expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION, VERSION)
+      raise arm_error.new("version read denied", status: 403)
+    end
 
-    expect(export).to eq(VERSION)
+    expect { export }.to raise_error(Kitchen::UserError, /HTTP 403/)
+    expect(journal).to include('"complete":true')
     expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION, VERSION)
   end
 
   it "keeps a version reserved after a lost response and a missing read" do
-    allow(client).to receive(:export_request).with(:put, VERSION, any_args) do |method, id, **options|
+    allow(client).to receive(:export_request).with(:put, VERSION, any_args) do |method, id, **options, &dispatch|
+      dispatch&.call
       @calls << [method, id, options]
       raise transient, "reply lost and no version visible"
     end
 
-    expect { export }.to raise_error(Kitchen::UserError, /no version visible/)
+    expect { export }.to raise_error(Kitchen::UserError, /Azure connection interrupted/)
     expect { export }.to raise_error(Kitchen::UserError, /waiting for Gallery version/)
     expect(writes.count { |method, id| method == :put && id == config[:export_gallery_version_id] }).to eq(1)
     expect(writes.none? { |method, _| method == :delete }).to be(true)
@@ -435,5 +452,376 @@ RSpec.describe Kitchen::Driver::Azure::GalleryExport do
       expect { export }.to raise_error(Kitchen::UserError, /already using/)
     end
     expect(writes).to be_empty
+  end
+
+  it "resumes a failed token refresh without recording an unsent Gallery PUT" do
+    set_env("AZURE_TENANT_ID" => "test", "AZURE_CLIENT_ID" => "test", "AZURE_CLIENT_SECRET" => "fixture")
+    arm = Kitchen::Driver::AzureCredentials.new(subscription_id: SUBSCRIPTION, environment: "Azure").arm_client
+    auth = stub_request(:post, "https://login.microsoftonline.com/test/oauth2/token")
+      .to_return(status: 503, body: '{"error":"temporary","error_description":"private-data"}')
+      .then.to_return(body: '{"access_token":"renewed","expires_in":"3600"}')
+    put = stub_request(:put, "https://management.azure.com#{VERSION}?api-version=2024-03-03")
+      .with(headers: { "Authorization" => "Bearer renewed" }).to_return(status: 201)
+    allow(client).to receive(:export_request).with(:put, VERSION, any_args) do |method, id, **options, &dispatch|
+      result = arm.export_request(method, id, **options, &dispatch)
+      azure_put(id, options.fetch(:body))
+      result
+    end
+
+    expect { export }.to raise_error(Kitchen::UserError, /HTTP 503/)
+    expect(JSON.parse(journal).values.first.fetch("operations")).not_to have_key("publish")
+    expect(put).not_to have_been_requested
+    expect(export).to eq(VERSION)
+    expect(auth).to have_been_requested.twice
+    expect(put).to have_been_requested.once
+    expect(journal).not_to match(/private-data|renewed|fixture/)
+    expect(logger).not_to have_received(:error).with(/private-data|renewed|fixture/)
+  end
+
+  it "rechecks a completed attempt without replaying mutations" do
+    expect(export).to eq(VERSION)
+    @calls.clear
+    expect(export).to eq(VERSION)
+    @resources.delete(VERSION)
+    expect { export }.to raise_error(Kitchen::UserError, /version is missing/)
+    expect(writes).to be_empty
+  end
+
+  it "rejects the replacement VM at the same source ID on a completed attempt" do
+    expect(export).to eq(VERSION)
+    @calls.clear
+    @resources[SOURCE]["properties"]["vmId"] = "different-vm"
+    expect { export }.to raise_error(Kitchen::UserError, /deleted or replaced/)
+    expect(writes).to be_empty
+  end
+
+  it "never hands off a version from an interrupted attempt on a replacement VM" do
+    @lose_response = true
+    expect { export }.to raise_error(Kitchen::UserError, /interrupted/)
+    @calls.clear
+    @resources[SOURCE]["properties"]["vmId"] = "different-vm"
+    expect { export }.to raise_error(Kitchen::UserError, /deleted or replaced/)
+    expect(writes).to be_empty
+  end
+
+  it "refuses to capture a swapped OS disk and restarts the original VM" do
+    allow(client).to receive(:export_request).with(:post, "#{SOURCE}/powerOff", any_args) do |*, **, &dispatch|
+      dispatch.call
+      @resources[SOURCE]["properties"]["storageProfile"]["osDisk"]["managedDisk"]["id"] = "#{DISK}-other"
+      azure_post("#{SOURCE}/powerOff")
+    end
+    expect { export }.to raise_error(Kitchen::UserError, /disk was replaced/)
+    expect(@power).to eq("running")
+    expect(writes.select { |method, _| method == :put }).to be_empty
+  end
+
+  it "requires explicit private permissions before stopping the source" do
+    @resources[GALLERY]["properties"].delete("sharingProfile")
+    expect { export }.to raise_error(Kitchen::UserError, /Azure RBAC only/)
+    expect(@calls).to include([:get, GALLERY, hash_including(query: { "$select" => "Permissions" })])
+    expect(writes).to be_empty
+  end
+
+  it "rechecks sharing and exclusion after a lost response before handoff" do
+    @lose_response = true
+    expect { export }.to raise_error(Kitchen::UserError, /interrupted/)
+    @resources[VERSION]["properties"]["publishingProfile"]["excludeFromLatest"] = false
+    expect { export }.to raise_error(Kitchen::UserError, /exclusion from latest/)
+    @resources[VERSION]["properties"]["publishingProfile"]["excludeFromLatest"] = true
+    @resources[GALLERY]["properties"]["sharingProfile"]["permissions"] = "Groups"
+    expect { export }.to raise_error(Kitchen::UserError, /Azure RBAC only/)
+    @resources[GALLERY]["properties"]["sharingProfile"]["permissions"] = "Private"
+    expect(export).to eq(VERSION)
+    expect(writes.count { |method, id| method == :put && id == VERSION }).to eq(1)
+  end
+
+  it "rejects a conflicting capture VM ID despite matching export tags" do
+    expect(export).to eq(VERSION)
+    @resources[VERSION]["properties"]["storageProfile"]["source"]["virtualMachineId"] = SOURCE
+    @calls.clear
+    expect { export }.to raise_error(Kitchen::UserError, /another export/)
+    expect(writes).to be_empty
+  end
+
+  it "refuses cleanup when a disposable resource has changed ownership" do
+    @deny_delete = true
+    expect { export }.to raise_error(Kitchen::UserError, /HTTP 403/)
+    @deny_delete = false
+    vm = @resources.keys.find { |id| id.include?("/virtualMachines/tkexp-") }
+    @resources.fetch(vm)["tags"] = { "kitchen-export-id" => "foreign" }
+    @calls.clear
+    expect { export }.to raise_error(Kitchen::UserError, /ownership cannot be confirmed/)
+    expect(writes).to be_empty
+    expect(@resources).to have_key(vm)
+  end
+
+  it "does not interpret invalid JSON during cleanup as resource absence" do
+    @deny_delete = true
+    expect { export }.to raise_error(Kitchen::UserError, /HTTP 403/)
+    @deny_delete = false
+    vm = @resources.keys.find { |id| id.include?("/virtualMachines/tkexp-") }
+    allow(client).to receive(:export_request).with(:get, vm, any_args).and_return(response.new(200, "invalid-private-data", {}))
+    @calls.clear
+    expect { export }.to raise_error(Kitchen::UserError, /invalid resource/)
+    expect(writes).to be_empty
+    expect(journal).not_to include("invalid-private-data")
+    expect(logger).not_to have_received(:error).with(/invalid-private-data/)
+  end
+
+  it "does not accept empty async status as confirmation and resumes without a second PUT" do
+    allow(client).to receive(:export_operation).with(OPERATION).and_return(json(200, {}), json(200, { "status" => "Succeeded" }))
+    expect { export }.to raise_error(Kitchen::UserError, /omitted asynchronous/)
+    expect(writes.none? { |method, _| method == :delete }).to be(true)
+    expect(export).to eq(VERSION)
+    expect(writes.count { |method, id| method == :put && id == VERSION }).to eq(1)
+  end
+
+  it "blocks recovery from a conflicting persisted journal" do
+    expect(export).to eq(VERSION)
+    path = Dir[File.join(config.fetch(:export_journal_directory), "*.json")].fetch(0)
+    File.write(path, journal.sub(SOURCE, "#{SOURCE}-other"))
+    @calls.clear
+    expect { export }.to raise_error(Kitchen::UserError, /invalid ownership/)
+    expect(@calls).to be_empty
+    File.write(path, "invalid-private-journal")
+    expect { export }.to raise_error(Kitchen::UserError, /Cannot parse Azure export journal/)
+    expect(@calls).to be_empty
+  end
+
+  it "requires removal of build access without publishing the script or credentials to logs" do
+    File.write(config.fetch(:export_prepare_script), "echo private-fixture")
+    @prepare_exit = 1
+    expect { export }.to raise_error(Kitchen::UserError, /preparation script failed/)
+    request = writes.find { |method, id| method == :put && id.include?("/runCommands/") }
+    script = request.last.dig(:body, "properties", "source", "script")
+    expect(script).to include("KITCHEN_EXPORT_BUILD_USER=build", ".ssh/authorized_keys", "ovf-env.xml",
+      "/etc/machine-id", "/etc/ssh/ssh_host_", "/var/lib/cloud/instance", "pipefail")
+    encoded = Base64.strict_encode64("echo private-fixture")
+    expect(script).to include(encoded)
+    expect(journal).not_to include(encoded)
+    expect(logger).not_to have_received(:error).with(/#{Regexp.escape(encoded)}|private-fixture|transient-password/)
+    expect(@resources).not_to have_key(VERSION)
+  end
+
+  it "rejects a foreign command even if it returns exit zero" do
+    allow(client).to receive(:export_request).with(:put, %r{/runCommands/}, any_args) do |_, id, **options, &dispatch|
+      dispatch.call
+      azure_put(id, options.fetch(:body).merge("tags" => { "kitchen-export-id" => "someone-else" }))
+    end
+    expect { export }.to raise_error(Kitchen::UserError, /ownership cannot be confirmed/)
+    expect(@resources).not_to have_key(VERSION)
+    expect(writes.none? { |_, id| id.end_with?("/generalize") }).to be(true)
+  end
+
+  it "cleans up when Azure rejects guest preparation without returning an exit code" do
+    allow(client).to receive(:export_request).with(:put, %r{/runCommands/}, any_args) do |_, id, **options, &dispatch|
+      dispatch.call
+      result = azure_put(id, options.fetch(:body))
+      @resources[id]["properties"] = { "provisioningState" => "Failed" }
+      result
+    end
+    expect { export }.to raise_error(Kitchen::UserError, /failed to provision the guest/)
+    expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION)
+  end
+
+  def alter_journal
+    path = Dir[File.join(config.fetch(:export_journal_directory), "*.json")].fetch(0)
+    attempts = JSON.parse(journal)
+    yield attempts.fetch(VERSION.downcase)
+    File.write(path, JSON.generate(attempts))
+  end
+
+  it "requires the VM and disk captured at creation before the first shutdown" do
+    @resources[SOURCE]["properties"]["vmId"] = "recreated"
+    expect { export }.to raise_error(Kitchen::UserError, /one Kitchen created/)
+    expect(writes).to be_empty
+  end
+
+  it "requires creation evidence for new exports" do
+    source_state.delete(:azure_vm_id)
+    expect { export }.to raise_error(Kitchen::UserError, /Create a new source/)
+    expect(writes).to be_empty
+  end
+
+  it "rechecks the disk and source power on retry and after cleanup" do
+    @regional_state = "Replicating"
+    expect { export }.to raise_error(Kitchen::UserError, /Timed out/)
+    @regional_state = "Completed"
+    @power = "stopped"
+    expect { export }.to raise_error(Kitchen::UserError, /power state/)
+    @power = "running"
+    disk = @resources[SOURCE].dig("properties", "storageProfile", "osDisk", "managedDisk")
+    disk["id"] = "#{DISK}-swapped"
+    expect { export }.to raise_error(Kitchen::UserError, /disk was replaced/)
+    disk["id"] = DISK
+    expect(export).to eq(VERSION)
+    disk["id"] = "#{DISK}-swapped"
+    expect { export }.to raise_error(Kitchen::UserError, /disk was replaced/)
+  end
+
+  it "does not retire an attempt when token acquisition fails before shutdown" do
+    blocked = true
+    allow(client).to receive(:export_request).with(:post, "#{SOURCE}/powerOff", any_args) do |_, id, **, &dispatch|
+      raise arm_error.new("no token", status: 503) if blocked
+
+      dispatch.call
+      azure_post(id)
+    end
+    expect { export }.to raise_error(Kitchen::UserError, /503/)
+    expect(JSON.parse(journal).values.first).to include("operations" => {}, "restore" => false)
+    expect(writes).to be_empty
+    blocked = false
+    expect(export).to eq(VERSION)
+  end
+
+  it "rechecks restart permission when a new runner retries throttled shutdown" do
+    expect(client).to receive(:export_request).with(:post, "#{SOURCE}/powerOff", any_args).once do |*, **, &dispatch|
+      dispatch.call
+      raise arm_error.new("throttled", status: 429)
+    end
+    expect { export }.to raise_error(Kitchen::UserError, /throttled/)
+    @clock += 20
+    @extra_permissions = ["Microsoft.Compute/virtualMachines/powerOff/action", "*/read"]
+    expect { export }.to raise_error(Kitchen::UserError, %r{virtualMachines/start/action})
+    expect(@power).to eq("running")
+  end
+
+  it "uses original resource keys when resuming cleanup with different ARM capitalisation" do
+    @deny_delete = true
+    expect { export }.to raise_error(Kitchen::UserError, /403/)
+    @deny_delete = false
+    expect(export(SOURCE.upcase)).to eq(VERSION)
+    expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION, VERSION)
+  end
+
+  context "when resuming a legacy deletion with no recorded polling protocol" do
+    let(:copy) { @resources.keys.find { |id| id.match?(%r{/virtualMachines/tkexp-[^/]+$}) } }
+
+    before do
+      @deny_delete = true
+      expect { export }.to raise_error(Kitchen::UserError, /403/)
+      @deny_delete = false
+      alter_journal do |attempt|
+        attempt["operations"]["delete-vm"] = { "url" => OPERATION, "poll_after" => 0, "accepted" => true }
+      end
+      @calls.clear
+    end
+
+    it "accepts a terminal 204 only after confirming the VM is absent" do
+      azure_delete(copy)
+      expect(client).to receive(:export_operation).with(OPERATION).and_return(json(204))
+      expect(export).to eq(VERSION)
+      expect(@calls).to include([:get, copy, anything])
+      expect(writes).not_to include([:delete, copy, anything])
+      expect(JSON.parse(journal).values.first.dig("operations", "delete-vm", "done")).to be(true)
+      expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION, VERSION)
+    end
+
+    it "does not accept an empty 200 even when a VM is absent" do
+      azure_delete(copy)
+      expect(client).to receive(:export_operation).with(OPERATION).and_return(json(200))
+      expect { export }.to raise_error(Kitchen::UserError, /operation status/)
+      expect(writes).to be_empty
+    end
+
+    it "does not accept a 204 while the VM is still present" do
+      expect(client).to receive(:export_operation).with(OPERATION).and_return(json(204))
+      expect { export }.to raise_error(Kitchen::UserError, /operation status/)
+      expect(writes).to be_empty
+    end
+  end
+
+  it "refuses to publish a copy prepared by a legacy command" do
+    allow(client).to receive(:export_request).with(:put, VERSION, any_args).and_raise(arm_error.new("token", status: 503))
+    expect { export }.to raise_error(Kitchen::UserError, /503/)
+    alter_journal { |attempt| attempt.delete("preparation_version") }
+    expect { export }.to raise_error(Kitchen::UserError, /Legacy guest preparation/)
+    expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION)
+  end
+
+  it "reconciles submitted legacy versions without authorising handoff or a new write" do
+    @lose_response = true
+    expect { export }.to raise_error(Kitchen::UserError, /interrupted/)
+    alter_journal do |attempt|
+      attempt.delete("identity")
+      attempt.delete("preparation_version")
+    end
+    @regional_state = "Replicating"
+    expect { export }.to raise_error(Kitchen::UserError, /Timed out/)
+    expect(writes.none? { |method, _| method == :delete }).to be(true)
+    @regional_state = "Completed"
+    expect { export }.to raise_error(Kitchen::UserError, /guest preparation/)
+    expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION, VERSION)
+    expect(writes.count { |method, id| method == :put && id == VERSION }).to eq(1)
+  end
+
+  it "checks sharing again at the first handoff after deleting temporary resources" do
+    allow(client).to receive(:export_request).with(:delete, anything, any_args) do |_, id, **, &dispatch|
+      dispatch.call
+      @resources[GALLERY]["properties"]["sharingProfile"]["permissions"] = "Community"
+      azure_delete(id)
+    end
+    expect { export }.to raise_error(Kitchen::UserError, /RBAC/)
+    expect(@resources.keys).to contain_exactly(SOURCE, DISK, GALLERY, DEFINITION, VERSION)
+  end
+
+  it "rejects contradictory private and community metadata" do
+    @resources[GALLERY]["properties"]["sharingProfile"]["communityGalleryInfo"] = { "communityGalleryEnabled" => true }
+    expect { export }.to raise_error(Kitchen::UserError, /RBAC/)
+    expect(writes).to be_empty
+  end
+
+  %w{excludeFromLatest regionalExcludeFromLatest}.each do |flag|
+    it "checks regional #{flag} despite global exclusion" do
+      @lose_response = true
+      expect { export }.to raise_error(Kitchen::UserError, /interrupted/)
+      @resources[VERSION].dig("properties", "publishingProfile", "targetRegions").first[flag] = false
+      expect { export }.to raise_error(Kitchen::UserError, /latest/)
+    end
+  end
+
+  it "honours exclusion in every target even if the global default includes the version" do
+    expect(export).to eq(VERSION)
+    profile = @resources[VERSION].dig("properties", "publishingProfile")
+    profile["excludeFromLatest"] = false
+    east, west = profile.fetch("targetRegions")
+    east["regionalExcludeFromLatest"] = true
+    west["excludeFromLatest"] = true
+    expect(export).to eq(VERSION)
+    west.delete("excludeFromLatest")
+    expect { export }.to raise_error(Kitchen::UserError, /exclusion from latest/)
+  end
+
+  it "requires an operation status even if a resource appears to be provisioned" do
+    allow(client).to receive(:export_operation).and_return(json(200, { "properties" => { "provisioningState" => "Succeeded" } }))
+    expect { export }.to raise_error(Kitchen::UserError, /asynchronous operation status/)
+  end
+
+  it "requires explicit completion on a legacy operation with an unknown polling protocol" do
+    @regional_state = "Replicating"
+    expect { export }.to raise_error(Kitchen::UserError, /Timed out/)
+    alter_journal do |attempt|
+      operation = attempt.dig("operations", "publish")
+      operation.delete("async")
+      operation.merge!("done" => false, "poll_after" => 0)
+    end
+    @regional_state = "Completed"
+    allow(client).to receive(:export_operation).and_return(json(200, {}))
+    expect { export }.to raise_error(Kitchen::UserError, /asynchronous operation status/)
+  end
+
+  it "does not submit a Gallery version after a generalisation without confirmation" do
+    allow(client).to receive(:export_request).with(:post, %r{/generalize$}, any_args) do |*, **, &dispatch|
+      dispatch.call
+      json(202)
+    end
+    expect { export }.to raise_error(Kitchen::UserError, /did not confirm generalisation/)
+    expect(@resources).not_to have_key(VERSION)
+  end
+
+  it "rechecks target regions even when the previous replication summary was complete" do
+    expect(export).to eq(VERSION)
+    @resources[VERSION].dig("properties", "publishingProfile", "targetRegions").pop
+    expect { export }.to raise_error(Kitchen::UserError, /no longer ready/)
   end
 end

@@ -31,7 +31,8 @@ RSpec.describe "kitchen package with the AzureRM driver" do
           )
         ).and_return(export)
 
-        Kitchen::CLI.start(%w{package default-jammy})
+        command = Kitchen::CLI.method_defined?(:export_snapshot) ? %w{snapshot export} : %w{package}
+        Kitchen::CLI.start(command + ["default-jammy"])
       end
     end
   end

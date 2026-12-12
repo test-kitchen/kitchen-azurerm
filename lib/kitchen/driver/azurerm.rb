@@ -3,6 +3,7 @@ require "kitchen"
 require_relative "azure_credentials"
 require_relative "azure/errors"
 require_relative "azure/gallery_export"
+require_relative "azure/source_connection"
 require_relative "azurerm_version"
 require "securerandom" unless defined?(SecureRandom)
 require "base64" unless defined?(Base64)
@@ -317,6 +318,10 @@ module Kitchen
           raise operation_error
         end
 
+        unless config[:export_gallery_version_id].to_s.empty?
+          source = virtual_machine_id(state[:subscription_id], state[:azure_resource_group_name], state[:vm_name])
+          Azure::ExportIdentity.record!(arm_client, state, source)
+        end
         state[:hostname] = resolve_hostname(state, deployment_parameters["nicName"])
       end
 
@@ -342,54 +347,13 @@ module Kitchen
         client = status_arm_client(state)
         Azure::GalleryExport.new(
           client: client,
+          identity: Azure::ExportIdentity.new(state),
           source_id: virtual_machine_id(source[:subscription_id], source[:azure_resource_group_name], source[:vm_name]),
           config: config,
           logger: logger,
-          restore_connection: ->(vm) { refresh_export_connection(client, state, vm) }
+          restore_connection: Azure::SourceConnection.new(client, instance, state, config)
         ).run
       end
-
-      # Resolves the original VM's address from its current NIC after restart.
-      # Older Core package hooks only read the state file, so save a changed
-      # address explicitly for subsequent Kitchen invocations.
-      def refresh_export_connection(client, state, vm)
-        interfaces = vm.fetch("properties").fetch("networkProfile").fetch("networkInterfaces")
-        primary = interfaces.find { |nic| nic.dig("properties", "primary") } || interfaces.first
-        nic = client.export_request(:get, primary.fetch("id"),
-          api_version: Azure::ArmClient::NETWORK_API_VERSION).json
-        addresses = nic.fetch("properties").fetch("ipConfigurations")
-        address = (addresses.find { |candidate| candidate.dig("properties", "primary") } || addresses.first).fetch("properties")
-        public_ip_id = address.dig("publicIPAddress", "id")
-        hostname = if public_ip_id
-                     public_ip = client.export_request(:get, public_ip_id,
-                       api_version: Azure::ArmClient::NETWORK_API_VERSION).json.fetch("properties")
-                     config[:use_fqdn_hostname] ? public_ip.dig("dnsSettings", "fqdn") : public_ip["ipAddress"]
-                   else
-                     address["privateIPAddress"]
-                   end
-        raise Kitchen::UserError, "Azure did not report a source address after restart" if hostname.to_s.empty?
-
-        save_export_hostname(state, hostname) if state[:hostname] != hostname
-        instance.transport.connection(state).wait_until_ready
-      end
-      private :refresh_export_connection
-
-      def save_export_hostname(state, hostname)
-        file = Kitchen::StateFile.new(config[:kitchen_root] || Dir.pwd, instance.name)
-        current = file.read
-        unless %i{server_id uuid vm_name azure_resource_group_name subscription_id}.all? { |key| current[key] == state[key] }
-          raise Kitchen::UserError, "Kitchen state changed during Azure export"
-        end
-
-        current[:hostname] = hostname
-        if file.respond_to?(:write_atomically)
-          file.write_atomically(current)
-        else
-          file.write(current)
-        end
-        state[:hostname] = hostname
-      end
-      private :save_export_hostname
 
       # Settings the driver cannot supply a default for, and what they are.
       #
@@ -1109,6 +1073,8 @@ module Kitchen
         end
 
         state.delete(:server_id)
+        state.delete(:azure_vm_id)
+        state.delete(:azure_os_disk_id)
         state.delete(:hostname)
         state.delete(:username)
         state.delete(:password)
@@ -1140,9 +1106,11 @@ module Kitchen
       # @param state [Hash] the instance state.
       # @return [Azure::ArmClient]
       def status_arm_client(state)
-        @arm_client ||= Kitchen::Driver::AzureCredentials.new(
-          subscription_id: status_subscription_id(state),
-          environment: state[:azure_environment] || config[:azure_environment]
+        subscription_id = status_subscription_id(state)
+        environment = state[:azure_environment] || config[:azure_environment]
+        @status_clients ||= {}
+        @status_clients[[subscription_id, environment]] ||= Kitchen::Driver::AzureCredentials.new(
+          subscription_id: subscription_id, environment: environment
         ).arm_client
       end
 

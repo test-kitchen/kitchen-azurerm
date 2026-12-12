@@ -368,6 +368,26 @@ Standard security, one persistent managed OS disk, and platform-managed
 encryption. Create a private **Generalized** Linux Gen2 x64 image definition
 with Standard security in an Azure Compute Gallery outside the source resource
 group. Reserve a fresh version in that definition for each export.
+Kitchen requires Azure to confirm private sharing explicitly. If the Gallery
+does not report a permission or reports conflicting sharing settings, export
+stops before submitting a version. Regional inclusion in `latest` also prevents
+handoff, even when the global setting excludes the version.
+
+Set `export_gallery_version_id` **before creating the source**. Kitchen records
+the Azure VM unique ID and managed OS disk ID at creation and checks both
+again before capture and handoff. Recreate older instances before starting
+a new export. An older journal can still restore the source, reconcile a
+submitted version and clean up owned resources. If Kitchen cannot prove
+which guest checks ran, inspect any submitted version and use a fresh version
+for the next attempt.
+
+| Export setting | Default | Purpose |
+| --- | --- | --- |
+| `export_gallery_version_id` | Required for export | Full resource ID of an unused version. |
+| `export_prepare_script` | Required for export | Project-owned Bash script to clean the copy. |
+| `export_replication_regions` | Source region | Additional Azure region names. |
+| `export_timeout` | `3600` | Polling budget in seconds. Source recovery can take additional time. |
+| `export_journal_directory` | `~/.kitchen/azurerm-exports` | Persistent directory shared by trusted runners. |
 
 ```yaml
 driver:
@@ -384,12 +404,15 @@ isolated disposable copy. The script must exit successfully after removing the
 build account and its access, removing SSH host keys, resetting the machine ID,
 and clearing cloud-init and Azure provisioning state. Remove application
 credentials and other build-specific data from the copy before handing it off.
+The script runs with Bash error and pipeline checks enabled. Remove the build
+account’s SSH keys and Azure provisioning data, including `/var/lib/waagent/ovf-env.xml`.
+See [Microsoft’s Linux deprovisioning guidance](https://learn.microsoft.com/en-us/azure/virtual-machines/generalize).
 Keep secrets out of the script because Azure stores its contents in the Run
 Command resource. The script receives `KITCHEN_EXPORT_BUILD_USER`.
 
 `export_replication_regions` defaults to the source region. Kitchen always
 includes the source region when extra regions are configured. `export_timeout`
-sets the wait budget in seconds for each invocation.
+sets the polling budget. Source recovery has at least 120 seconds after an interruption.
 
 The export principal needs resource-group-scoped access to read power and
 network state, gracefully stop and start the original VM, manage the temporary
@@ -429,6 +452,12 @@ If Kitchen restored the source without confirming a snapshot, repeat the
 same export to finish cleanup, then choose a fresh version. To publish another
 artifact after a completed attempt, configure an unused version. The Gallery
 owner manages sharing and retirement.
+
+Keep journals writable only by trusted runners. An interrupted cleanup can
+remove owned resources without Gallery access. Kitchen then checks the version
+again before reporting success. Restore read access if this check fails.
+A completed journal cannot republish a replacement VM or recreate a deleted
+version. Choose a fresh version for a new build.
 
 ## Other commands
 

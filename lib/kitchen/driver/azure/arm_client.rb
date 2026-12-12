@@ -181,8 +181,8 @@ module Kitchen
         # @param allow [Array<Integer>]
         # @param headers [Hash]
         # @return [Http::Response]
-        def export_request(method, id, api_version: COMPUTE_API_VERSION, query: {}, body: nil, allow: [], headers: {})
-          call(method, escape(id), api_version:, query:, body:, allow:, headers:, retry_writes: false)
+        def export_request(method, id, api_version: COMPUTE_API_VERSION, query: {}, body: nil, allow: [], headers: {}, &before_dispatch)
+          call(method, escape(id), api_version:, query:, body:, allow:, headers:, retry_writes: false, &before_dispatch)
         end
 
         # Validates an ARM polling URL before it is persisted or authenticated.
@@ -203,6 +203,8 @@ module Kitchen
           end
 
           uri.to_s
+        rescue URI::InvalidURIError, ArgumentError
+          raise OperationError, "Azure returned an invalid operation URL", cause: nil
         end
 
         # Reads an ARM polling or continuation URL.
@@ -260,10 +262,10 @@ module Kitchen
         # @param allow [Array<Integer>] non-2xx statuses to treat as success.
         # @return [Http::Response]
         # @raise [OperationError] when ARM returns an unexpected status.
-        def call(method, path, api_version:, body: nil, allow: [], query: {}, headers: {}, retry_writes: true)
+        def call(method, path, api_version:, body: nil, allow: [], query: {}, headers: {}, retry_writes: true, &before_dispatch)
           params = URI.encode_www_form({ "api-version" => api_version }.merge(query))
           url = "#{environment.resource_manager_url.chomp("/")}#{path}?#{params}"
-          request(method, url, path, body:, allow:, headers:, retry_writes:)
+          request(method, url, path, body:, allow:, headers:, retry_writes:, &before_dispatch)
         end
 
         def request(method, url, path, body: nil, allow: [], headers: {}, retry_writes: true)
@@ -274,7 +276,10 @@ module Kitchen
           }.merge(headers)
           headers["Content-Type"] = "application/json" if body
 
-          response = Http.request(method:, url:, headers:, body: body && JSON.generate(body), retry_writes:)
+          payload = JSON.generate(body) if body
+          # Only journal a write once authentication and serialisation have succeeded.
+          yield if block_given?
+          response = Http.request(method:, url:, headers:, body: payload, retry_writes:)
           return response if response.success? || allow.include?(response.status)
 
           raise OperationError.new(
